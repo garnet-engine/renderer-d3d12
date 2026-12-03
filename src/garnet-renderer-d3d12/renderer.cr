@@ -438,8 +438,10 @@ module Garnet::D3D12
                  created
                end
       cache_texture(resource)
-      native.stream_revision = source.stream.upload_since(native.stream_revision) do |pixels|
-        @device.update_texture(native.handle, pixels, 0, 0, info.width, info.height, info.color_space.srgb?)
+      # Only the rectangles published since this copy (or the whole frame).
+      native.stream_revision = source.stream.upload_since(native.stream_revision) do |pixels, rect|
+        packed = Graphics::PixelUpload.region(info, pixels, rect).packed
+        @device.update_texture(native.handle, packed, rect.x, rect.y, rect.width, rect.height, info.color_space.srgb?)
       end
       native
     end

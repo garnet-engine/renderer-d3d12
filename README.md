@@ -76,7 +76,9 @@ does:
   edge lines, outlines, planar reflections with clip planes and flipped
   culling, scene-depth sampling (`soft_depth`), multisampling and every
   `DebugView3D`.
-- **Textures:** dynamic and streaming textures, CPU-built mip chains, and
+- **Textures:** dynamic and streaming textures (a `StreamingTexture`
+  rectangle update copies only the rectangles published since the last
+  upload, with `CopyTextureRegion`), CPU-built mip chains, and
   precomputed KTX2/EXR textures in their native DXGI formats (BC1, BC3,
   BC4, BC5, BC7 and RGBA16F); ASTC, which Direct3D 12 lacks, is decoded to
   RGBA8 first. `renderer.supports?(format)` reports native formats.

@@ -84,7 +84,7 @@ jobs:
         run: |
           CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec --verbose \
             spec/renderer_spec.cr spec/debug_views_spec.cr spec/texture_formats_spec.cr spec/composition_3d_spec.cr \
-            spec/uv_sets_spec.cr
+            spec/uv_sets_spec.cr spec/streaming_rects_spec.cr
 
       # Compares the shared 2D fixture and lit 3D frames with OpenGL
       # (llvmpipe), and the built-in Materials3D scenes with the OpenGL
