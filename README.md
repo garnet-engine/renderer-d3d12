@@ -137,6 +137,18 @@ then presents. `present(texture, width, height) { |list| ... }` yields the
 command list while the back buffer is still a render target, for captures.
 `vsync=` applies to the attached presenter and to one attached later.
 
+## Mesh vertex streams
+
+The 3D input layout has one slot per stream (`TEXCOORD0`-`TEXCOORD8`):
+position, UV set 0, normal, joint indices and weights, colour, then
+`Mesh3D#extra_uvs` (UV sets 1-3) in slots 6-8. A mesh uploads only the
+streams it has; the renderer's shared zero buffer stands in for the rest.
+Materials pick a set per texture with `Material3D#uv_set` and
+`MaterialMap3D#uv_set`; see the
+[shared contract](../graphics/README.md#depth-tested-scenes).
+`spec/uv_sets_spec.cr` renders every set and an occlusion map on set 1 on
+WARP.
+
 ## 3D multisampling
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 renders into

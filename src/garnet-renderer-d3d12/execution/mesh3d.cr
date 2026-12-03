@@ -41,10 +41,11 @@ module Garnet::D3D12::Execution
     end
 
     # Bytes per vertex of each stream, by attribute location: position, UV,
-    # normal, joint indices, joint weights, color.
-    VERTEX_STRIDES_3D = {12, 8, 12, 16, 16, 16}
+    # normal, joint indices, joint weights, color and UV sets 1-3.
+    VERTEX_STRIDES_3D = {12, 8, 12, 16, 16, 16, 8, 8, 8}
     VERTEX_FORMATS_3D = {DX::Format::R32G32B32Float, DX::Format::R32G32Float, DX::Format::R32G32B32Float,
-                         DX::Format::R32G32B32A32Float, DX::Format::R32G32B32A32Float, DX::Format::R32G32B32A32Float}
+                         DX::Format::R32G32B32A32Float, DX::Format::R32G32B32A32Float, DX::Format::R32G32B32A32Float,
+                         DX::Format::R32G32Float, DX::Format::R32G32Float, DX::Format::R32G32Float}
     PHYSICAL_MAPS_3D = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
     # The material parameter block of custom programs.
     PARAMETER_REGISTER_3D = 9
@@ -282,7 +283,7 @@ module Garnet::D3D12::Execution
     # vertex buffers by attribute location; `#zero_vertices_3d` stands in for
     # missing ones.
     def draw_3d(list : DX::GraphicsCommandList, batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?,
-                streams : StaticArray(Buffer?, 6), indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
+                streams : StaticArray(Buffer?, 9), indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None) : Nil
@@ -324,7 +325,7 @@ module Garnet::D3D12::Execution
       textures.each { |value| value.try { |sampled| transition(list, sampled, DX::ResourceStates::AllShaderResource) unless sampled.depth? } }
       bind_textures(list, layout, textures)
       bind_samplers(list, layout, samplers)
-      views = Array(DX::VertexBufferView).new(6) { |index| vertex_view(streams[index] || zeros, VERTEX_STRIDES_3D[index]) }
+      views = Array(DX::VertexBufferView).new(streams.size) { |index| vertex_view(streams[index] || zeros, VERTEX_STRIDES_3D[index]) }
       list.set_vertex_buffers(0, views)
       list.set_index_buffer(index_view(indices))
       list.draw_indexed_instanced(draw.mesh.indices.size, batch.size, 0, 0, 0)

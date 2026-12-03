@@ -33,10 +33,12 @@ module Garnet::D3D12
           skin = draw.skin
           streams = StaticArray[upload(mesh.positions, @floats).as(Execution::Buffer?), mesh.uvs.try { |data| upload(data, @floats) },
             mesh.normals.try { |data| upload(data, @floats) }, skin.try { |pose| upload(pose.binding.joints, @floats) },
-            skin.try { |pose| upload(pose.binding.weights, @floats) }, mesh.colors.try { |data| upload(data, @floats) }]
+            skin.try { |pose| upload(pose.binding.weights, @floats) }, mesh.colors.try { |data| upload(data, @floats) },
+            mesh.uv_set(1).try { |data| upload(data, @floats) }, mesh.uv_set(2).try { |data| upload(data, @floats) },
+            mesh.uv_set(3).try { |data| upload(data, @floats) }]
           texture = prepare(material.texture || Graphics::Drawing.white)
           map_flags = StaticArray(Float32, 4).new { |index| material.physical_maps[index] ? 1_f32 : 0_f32 }
-          block = packer.draw(batch, uvs: !mesh.uvs.nil?, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+          block = packer.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
             premultiplied: texture.info.alpha_mode.premultiplied?, base_bottom_up: false, map_flags: map_flags,
             outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
             scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, -1_f32]).dup
