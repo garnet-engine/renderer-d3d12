@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Direct3D 12 only exists on Windows. Elsewhere the renderer type-checks
+  # and the specs cross-compile for x86_64-pc-windows-msvc.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.19.1
+
+      - name: Install shards
+        run: shards install --skip-postinstall
+
+      - name: Type-check the renderer
+        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal build --no-codegen src/garnet-renderer-d3d12.cr
+
+      - name: Cross-compile the specs for Windows
+        run: |
+          mkdir -p bin
+          CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal build --cross-compile --target x86_64-pc-windows-msvc \
+            spec/*_spec.cr -o bin/specs
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The runners have no GPU: use WARP, Direct3D 12's software rasteriser.
+      # DXGI lists it as a hardware adapter there, so ask for it explicitly.
+      GARNET_D3D12_WARP: "1"
+      GLFW_VERSION: "3.4"
+      MESA_VERSION: "26.3.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.19.1
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      # The parity spec compares with OpenGL through a hidden GLFW window.
+      - name: Install GLFW
+        run: |
+          curl -fsSL -o glfw.zip "https://github.com/glfw/glfw/releases/download/${GLFW_VERSION}/glfw-${GLFW_VERSION}.bin.WIN64.zip"
+          unzip -q glfw.zip -d "$RUNNER_TEMP"
+          glfw_lib="$RUNNER_TEMP/glfw-${GLFW_VERSION}.bin.WIN64/lib-vc2022"
+          echo "CRYSTAL_LIBRARY_PATH=$(crystal env CRYSTAL_LIBRARY_PATH);$(cygpath -w "$glfw_lib")" >> "$GITHUB_ENV"
+          cygpath -w "$glfw_lib" >> "$GITHUB_PATH"
+
+      # Windows' own opengl32.dll stops at OpenGL 1.1. Mesa's llvmpipe
+      # opengl32.dll, placed beside the parity executable, provides the
+      # OpenGL reference.
+      - name: Install Mesa llvmpipe
+        run: |
+          curl -fsSL -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/${MESA_VERSION}/mesa3d-${MESA_VERSION}-release-msvc.7z"
+          7z x -y -o"$RUNNER_TEMP/mesa" mesa.7z > /dev/null
+
+      # The OpenGL renderer's dependencies build native libraries with MSVC
+      # and make in their postinstalls.
+      - name: Install GNU make
+        run: choco install make --no-progress -y
+
+      - name: Install shards
+        run: shards install
+
+      - name: Run Direct3D 12 specs on WARP
+        run: |
+          CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec --verbose \
+            spec/renderer_spec.cr spec/debug_views_spec.cr spec/texture_formats_spec.cr spec/composition_3d_spec.cr
+
+      # Compares the shared 2D fixture and lit 3D frames with OpenGL
+      # (llvmpipe), and the built-in Materials3D scenes with the OpenGL
+      # reference images checked into graphics-testing.
+      - name: Run the OpenGL parity spec
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          mkdir -p bin
+          cp "$RUNNER_TEMP"/mesa/x64/opengl32.dll "$RUNNER_TEMP"/mesa/x64/libgallium_wgl.dll bin/
+          cp "$RUNNER_TEMP"/mesa/x64/libglapi.dll bin/ 2>/dev/null || true
+          CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal build spec/parity_spec.cr -o bin/parity.exe
+          ./bin/parity.exe --verbose

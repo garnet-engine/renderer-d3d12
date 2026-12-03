@@ -1,0 +1,25 @@
+name: garnet-renderer-d3d12
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Concrete Direct3D 12 renderer for Garnet graphics
+dependencies:
+  garnet-jobs:
+    github: garnet-engine/jobs
+    branch: main
+  d3d12:
+    github: garnet-engine/d3d12.cr
+    branch: main
+  garnet-graphics:
+    github: garnet-engine/graphics
+    branch: main
+development_dependencies:
+  garnet-graphics-testing:
+    github: garnet-engine/graphics-testing
+    branch: main
+  garnet-renderer-gl:
+    github: garnet-engine/renderer-gl
+    branch: main
+  garnet-platform-glfw:
+    github: garnet-engine/platform-glfw
+    branch: main

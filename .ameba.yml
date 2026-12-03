@@ -1,0 +1,22 @@
+# Ameba configuration (https://github.com/crystal-ameba/ameba)
+Globs:
+  - "**/*.cr"
+  - "!lib/**"
+
+Version: "1.7.0"
+
+# The 3D frame planners walk every phase of a frame in one place, as in
+# the Vulkan and Metal renderers.
+Metrics/CyclomaticComplexity:
+  Excluded:
+  - src/garnet-renderer-d3d12/mesh3d.cr
+  - src/garnet-renderer-d3d12/execution/mesh3d.cr
+
+# `handle` is cleared so the ensure block does not close a returned texture.
+Lint/UselessAssign:
+  Excluded:
+  - src/garnet-renderer-d3d12/renderer.cr
+
+Style/MultilineCurlyBlock:
+  Excluded:
+  - src/garnet-renderer-d3d12/mesh3d.cr

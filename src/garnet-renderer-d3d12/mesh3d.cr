@@ -1,0 +1,87 @@
+module Garnet::D3D12
+  class Renderer
+    @uniforms_3d = Graphics::Mesh3DUniforms.new
+
+    private def render_scene_3d(frame : Graphics::Frame3D) : Graphics::Texture
+      check
+      render_scope do
+        shadow = frame.shadow
+        shadow_image, bound, cascades = shadow_inputs_3d(frame)
+        shadow_texture = prepare(shadow_image)
+        edges = frame.edges if frame.output.color?
+        ssao = frame.ssao if frame.output.color?
+        batches = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame))
+        needs_scene_depth = frame.output.color? && batches.any?(&.draw.material.reads_scene_depth?)
+        inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
+        phases = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(batches) : {batches, [] of Graphics::DrawBatch3D}
+        split = phases[0].size
+        lighting = frame.environment.uniforms(frame.eye)
+        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        packer = @uniforms_3d.frame(view_projection: frame.view_projection, environment: lighting,
+          probe: frame.environment.diffuse_probe_uniforms, spots: frame.environment.spot_uniforms, bound_shadows: bound,
+          cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
+          shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
+          shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
+          clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: false,
+          debug_view: frame.debug_view)
+        debug = Execution::Device::DebugMode3D.for(frame.debug_view)
+        target = frame.target
+        draws = (phases[0] + phases[1]).map do |batch|
+          draw = batch.draw
+          mesh = draw.mesh
+          material = draw.material
+          skin = draw.skin
+          streams = StaticArray[upload(mesh.positions, @floats).as(Execution::Buffer?), mesh.uvs.try { |data| upload(data, @floats) },
+            mesh.normals.try { |data| upload(data, @floats) }, skin.try { |pose| upload(pose.binding.joints, @floats) },
+            skin.try { |pose| upload(pose.binding.weights, @floats) }, mesh.colors.try { |data| upload(data, @floats) }]
+          texture = prepare(material.texture || Graphics::Drawing.white)
+          map_flags = StaticArray(Float32, 4).new { |index| material.physical_maps[index] ? 1_f32 : 0_f32 }
+          block = packer.draw(batch, uvs: !mesh.uvs.nil?, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+            premultiplied: texture.info.alpha_mode.premultiplied?, base_bottom_up: false, map_flags: map_flags,
+            outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
+            scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, -1_f32]).dup
+          # Debug views draw every batch with the built-in program.
+          program = frame.output.color? && frame.debug_view.lit? ? material.program : nil
+          parameters = program && material.parameters.try(&.bytes)
+          maps = material.physical_maps.map { |map| {prepare(map.try(&.texture) || Graphics::Drawing.white).handle,
+                                                     map.try(&.sampler) || Graphics::Sampler3D.new} }.to_a
+          {batch, block, parameters, streams, upload(mesh.indices, @indices), texture, maps, program}
+        end
+        @device.zero_vertices_3d(draws.max_of?(&.[0].draw.mesh.vertex_count) || 1)
+        samples = @device.supported_msaa_3d(frame.msaa, reads_depth: !edges.nil? || !ssao.nil? || needs_scene_depth)
+        handle = @device.render_3d(frame, edges: !edges.nil?, ssao: !ssao.nil?, scene_depth: needs_scene_depth,
+          samples: samples, label: timing_label_3d(frame)) do |list, phase|
+          if phase == 3
+            block = (ssao || raise Graphics::Error.new("SSAO phase without SSAO")).uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
+            @device.draw_ssao_raw_3d(list, block.bytes)
+            next
+          end
+          if phase == 1
+            if style = ssao
+              block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
+              @device.draw_ssao_blur_3d(list, frame.target.format, block.bytes, samples)
+            end
+            next
+          end
+          if phase == 4
+            if style = edges
+              block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.outline_scale,
+                frame.target.width, frame.target.height, -1_f32)
+              @device.draw_edges_3d(list, frame.target.format, block.bytes, samples)
+            end
+            next
+          end
+          draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
+            next if (phase == 0) != (index < split)
+            @device.draw_3d(list, batch, block, parameters, streams, indices, texture.handle,
+              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
+              debug: debug)
+          end
+        end
+        info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
+          alpha_mode: Graphics::AlphaMode::Premultiplied, format: target.format)
+        texture(track(handle, info))
+      end
+    end
+  end
+end
