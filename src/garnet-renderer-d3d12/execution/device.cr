@@ -232,6 +232,8 @@ module Garnet::D3D12::Execution
     # --- Textures ---------------------------------------------------------
 
     MAX_EXTENT = 16384
+    # The `b` register every 2D fragment stage's own parameter block shares.
+    PARAMS_REGISTER_2D = Graphics::Draw2DUniforms::PARAMS_BINDING
 
     # Creates a texture in *format* (RGBA8 by default, sRGB per *srgb*;
     # RGBA16F with *hdr*), with a shader resource view and, for a *target*,
@@ -568,7 +570,9 @@ module Garnet::D3D12::Execution
     end
 
     # The root signature of every 2D fragment stage: `Graphics::Shaders::Draw2D`
-    # and `Draw2DPost` declare the same registers.
+    # declares every register the stages use, with each stage's own
+    # parameter block sharing one root constant buffer view
+    # (`Graphics::Draw2DUniforms::PARAMS_BINDING`).
     private def layout_2d : RootLayout
       layout(:draw2d) { Graphics::Shaders::Draw2D::HLSL_REGISTERS }
     end
@@ -576,7 +580,7 @@ module Garnet::D3D12::Execution
     private def pipeline_2d(format : Graphics::ColorFormat, stage : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : DX::PipelineState
       @pipelines_2d[{format, stage, mode}] ||= begin
         vertex = ShaderCache.compile(Graphics::Shaders::Draw2D::DRAW2D_VERTEX.hlsl, "vs_5_1")
-        fragment = ShaderCache.compile(stage.entry.hlsl, "ps_5_1")
+        fragment = ShaderCache.compile(stage.shader.hlsl, "ps_5_1")
         desc = DX::GraphicsPipelineDesc.new(layout_2d.signature, vertex, fragment)
         desc.input_layout = [DX::InputElement.new("TEXCOORD", DX::Format::R32G32Float, 0_u32, 0_u32, 0_u32),
                              DX::InputElement.new("TEXCOORD", DX::Format::R32G32Float, 0_u32, 1_u32, 1_u32)]
@@ -630,11 +634,14 @@ module Garnet::D3D12::Execution
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
-    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`)
-    # and *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`).
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`),
+    # *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`) and
+    # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
+    # empty for a stage without one, which leaves its root view unset).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes,
              sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture,
-             blend = Graphics::DirectBlend::SourceOver, fragment = Graphics::Draw2DFragment::Draw)
+             blend = Graphics::DirectBlend::SourceOver, fragment = Graphics::Draw2DFragment::Draw,
+             params : Bytes = Bytes.empty)
       check
       output = @active_output || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
@@ -646,6 +653,7 @@ module Garnet::D3D12::Execution
       list.set_pipeline_state(pipeline_2d(@active_format, fragment, blend))
       [texture, mask, vertex_tint].each { |resource| resource.try { |value| transition(list, value, DX::ResourceStates::AllShaderResource) } }
       bind_constants(list, layout, 2, uniforms)
+      bind_constants(list, layout, PARAMS_REGISTER_2D, params) unless params.empty?
       bind_textures(list, layout, [texture, mask || texture, nil, vertex_tint])
       bind_samplers(list, layout, {0 => sampler_2d(sampler), 1 => LINEAR, 3 => NEAREST})
       list.set_vertex_buffers(0, [vertex_view(positions, 8), vertex_view(uvs, 8)])
