@@ -281,11 +281,13 @@ module Garnet::D3D12::Execution
     # Draws *batch* with *block*, its packed Draw3D uniforms, and
     # *parameters*, its material's parameter block. *streams* holds the
     # vertex buffers by attribute location; `#zero_vertices_3d` stands in for
-    # missing ones.
+    # missing ones. *lightmap* is the material's baked lightmap, if any,
+    # sampled with *lightmap_sampler*; textures nothing fills read as null
+    # views.
     def draw_3d(list : DX::GraphicsCommandList, batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?,
                 streams : StaticArray(Buffer?, 9), indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
-                maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
-                program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
+                maps : Array(Tuple(Texture, Graphics::Sampler3D)), lightmap : Texture?, lightmap_sampler : Graphics::Sampler3D,
+                format : Graphics::ColorFormat, program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None) : Nil
       draw = batch.draw
       material = draw.material
@@ -321,6 +323,10 @@ module Garnet::D3D12::Execution
       maps.each_with_index do |(map, settings), index|
         textures[bindings[PHYSICAL_MAPS_3D[index]]] = map
         samplers[bindings[PHYSICAL_MAPS_3D[index]]] = sampler_3d(settings.for_levels(map.levels))
+      end
+      if baked = lightmap
+        textures[bindings["lightmapImage"]] = baked
+        samplers[bindings["lightmapImage"]] = sampler_3d(lightmap_sampler.for_levels(baked.levels))
       end
       textures.each { |value| value.try { |sampled| transition(list, sampled, DX::ResourceStates::AllShaderResource) unless sampled.depth? } }
       bind_textures(list, layout, textures)
