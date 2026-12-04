@@ -35,7 +35,9 @@ module Garnet::D3D12::Execution
     @uploads : UploadArena
     @null_srv : Int32
     @layouts = {} of Symbol => RootLayout
-    @pipelines_2d = {} of Tuple(Graphics::ColorFormat, Graphics::DirectBlend) => DX::PipelineState
+    # 2D pipelines by format, fragment stage and blend mode, all over
+    # `layout_2d`, built on first use.
+    @pipelines_2d = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => DX::PipelineState
     @texture_formats = Set(Graphics::TextureFormat).new
     # The active 2D pass: its output, format and timing.
     @active_output : Texture?
@@ -565,14 +567,16 @@ module Garnet::D3D12::Execution
       DX::Format::R16G16B16A16Float
     end
 
+    # The root signature of every 2D fragment stage: `Graphics::Shaders::Draw2D`
+    # and `Draw2DPost` declare the same registers.
     private def layout_2d : RootLayout
       layout(:draw2d) { Graphics::Shaders::Draw2D::HLSL_REGISTERS }
     end
 
-    private def pipeline_2d(format : Graphics::ColorFormat, mode : Graphics::DirectBlend) : DX::PipelineState
-      @pipelines_2d[{format, mode}] ||= begin
+    private def pipeline_2d(format : Graphics::ColorFormat, stage : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : DX::PipelineState
+      @pipelines_2d[{format, stage, mode}] ||= begin
         vertex = ShaderCache.compile(Graphics::Shaders::Draw2D::DRAW2D_VERTEX.hlsl, "vs_5_1")
-        fragment = ShaderCache.compile(Graphics::Shaders::Draw2D::DRAW2D_FRAGMENT.hlsl, "ps_5_1")
+        fragment = ShaderCache.compile(stage.entry.hlsl, "ps_5_1")
         desc = DX::GraphicsPipelineDesc.new(layout_2d.signature, vertex, fragment)
         desc.input_layout = [DX::InputElement.new("TEXCOORD", DX::Format::R32G32Float, 0_u32, 0_u32, 0_u32),
                              DX::InputElement.new("TEXCOORD", DX::Format::R32G32Float, 0_u32, 1_u32, 1_u32)]
@@ -606,7 +610,7 @@ module Garnet::D3D12::Execution
       end
       output = destination || allocate_texture(width, height, false, target: true, hdr: format.hdr?)
       begin
-        pipeline_2d(format, Graphics::DirectBlend::SourceOver)
+        pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver)
         list = begin_list
         @active_output, @active_format = output, format
         start_timed_2d(list, label) if label
@@ -626,10 +630,11 @@ module Garnet::D3D12::Execution
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
-    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`).
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`)
+    # and *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes,
              sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture,
-             blend = Graphics::DirectBlend::SourceOver)
+             blend = Graphics::DirectBlend::SourceOver, fragment = Graphics::Draw2DFragment::Draw)
       check
       output = @active_output || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
@@ -638,7 +643,7 @@ module Garnet::D3D12::Execution
       raise ArgumentError.new("Cannot sample the active render target") if output.same?(texture) || output.same?(mask)
       list = @list
       layout = layout_2d
-      list.set_pipeline_state(pipeline_2d(@active_format, blend))
+      list.set_pipeline_state(pipeline_2d(@active_format, fragment, blend))
       [texture, mask, vertex_tint].each { |resource| resource.try { |value| transition(list, value, DX::ResourceStates::AllShaderResource) } }
       bind_constants(list, layout, 2, uniforms)
       bind_textures(list, layout, [texture, mask || texture, nil, vertex_tint])
