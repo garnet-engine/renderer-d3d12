@@ -17,7 +17,7 @@ module Garnet::D3D12::Execution
     @ssao_raw_pipeline_3d : DX::PipelineState?
     @resolve_depth_pipeline_3d : DX::PipelineState?
 
-    private alias PipelineKey3D = Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32, DebugMode3D)
+    private alias PipelineKey3D = Tuple(Graphics::ColorFormat, Graphics::Vertex3D?, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32, DebugMode3D)
     private alias EdgeShaders = Graphics::Shaders::Edges3D
     private alias SsaoShaders = Graphics::Shaders::Ssao3D
     private alias MeshShaders = Graphics::Shaders::Mesh3D
@@ -41,11 +41,12 @@ module Garnet::D3D12::Execution
     end
 
     # Bytes per vertex of each stream, by attribute location: position, UV,
-    # normal, joint indices, joint weights, color and UV sets 1-3.
-    VERTEX_STRIDES_3D = {12, 8, 12, 16, 16, 16, 8, 8, 8}
+    # normal, joint indices, joint weights, color, UV sets 1-3, and tangent.
+    VERTEX_STRIDES_3D = {12, 8, 12, 16, 16, 16, 8, 8, 8, 16}
     VERTEX_FORMATS_3D = {DX::Format::R32G32B32Float, DX::Format::R32G32Float, DX::Format::R32G32B32Float,
                          DX::Format::R32G32B32A32Float, DX::Format::R32G32B32A32Float, DX::Format::R32G32B32A32Float,
-                         DX::Format::R32G32Float, DX::Format::R32G32Float, DX::Format::R32G32Float}
+                         DX::Format::R32G32Float, DX::Format::R32G32Float, DX::Format::R32G32Float,
+                         DX::Format::R32G32B32A32Float}
     PHYSICAL_MAPS_3D = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
     # The material parameter block of custom programs.
     PARAMETER_REGISTER_3D = 9
@@ -103,7 +104,7 @@ module Garnet::D3D12::Execution
                else
                  [-1]
                end
-      output = allocate_texture(target.width, target.height, false, target: true, hdr: target.format.hdr?,
+      output = allocate_texture(target.width, target.height, false, target: true, format: color_format(target.format),
         state: DX::ResourceStates::RenderTarget)
       begin
         depth = depth_3d(target.width, target.height)
@@ -285,16 +286,18 @@ module Garnet::D3D12::Execution
     # sampled with *lightmap_sampler*; textures nothing fills read as null
     # views.
     def draw_3d(list : DX::GraphicsCommandList, batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?,
-                streams : StaticArray(Buffer?, 9), indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
+                streams : StaticArray(Buffer?, 10), indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), lightmap : Texture?, lightmap_sampler : Graphics::Sampler3D,
                 format : Graphics::ColorFormat, program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
-                debug : DebugMode3D = DebugMode3D::None) : Nil
+                debug : DebugMode3D = DebugMode3D::None, *, probe_volume : Texture? = nil, cluster_data : Texture? = nil,
+                vertex : Graphics::Vertex3D? = nil) : Nil
       draw = batch.draw
       material = draw.material
       layout = layout_3d
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
       program = nil unless debug.none?
-      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
+      vertex = nil unless debug.none?
+      key = {format, vertex, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
       pipeline = @pipelines_3d[key] ||= make_pipeline_3d(key, layout)
       scene = @scene_depth_3d || raise Graphics::Error.new("3D draw outside a 3D frame")
       zeros = @zero_vertices_3d || raise ArgumentError.new("Reserve zero vertices before drawing")
@@ -315,10 +318,12 @@ module Garnet::D3D12::Execution
       textures[bindings["specularImage"]] = specular
       textures[bindings["sceneDepthImage"]] = scene
       samplers = {
-        bindings["base"]            => sampler_3d(material.sampler.for_levels(texture.levels)),
-        bindings["shadowImage"]     => NEAREST,
-        bindings["specularImage"]   => sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)),
-        bindings["sceneDepthImage"] => NEAREST,
+        bindings["base"]             => sampler_3d(material.sampler.for_levels(texture.levels)),
+        bindings["shadowImage"]      => NEAREST,
+        bindings["specularImage"]    => sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)),
+        bindings["sceneDepthImage"]  => NEAREST,
+        bindings["probeVolumeImage"] => LINEAR,
+        bindings["clusterDataImage"] => NEAREST,
       }
       maps.each_with_index do |(map, settings), index|
         textures[bindings[PHYSICAL_MAPS_3D[index]]] = map
@@ -328,6 +333,8 @@ module Garnet::D3D12::Execution
         textures[bindings["lightmapImage"]] = baked
         samplers[bindings["lightmapImage"]] = sampler_3d(lightmap_sampler.for_levels(baked.levels))
       end
+      textures[bindings["probeVolumeImage"]] = probe_volume if probe_volume
+      textures[bindings["clusterDataImage"]] = cluster_data if cluster_data
       textures.each { |value| value.try { |sampled| transition(list, sampled, DX::ResourceStates::AllShaderResource) unless sampled.depth? } }
       bind_textures(list, layout, textures)
       bind_samplers(list, layout, samplers)
@@ -338,8 +345,10 @@ module Garnet::D3D12::Execution
     end
 
     private def make_pipeline_3d(key : PipelineKey3D, layout : RootLayout) : DX::PipelineState
-      format, program, alpha, depth_write, double_sided, flip_cull, samples, debug = key
-      vertex = ShaderCache.compile(MeshShaders::MESH3D_VERTEX.hlsl, "vs_5_1")
+      format, vertex_program, program, alpha, depth_write, double_sided, flip_cull, samples, debug = key
+      vertex_source = vertex_program ? vertex_program.hlsl : MeshShaders::MESH3D_VERTEX.hlsl
+      raise Graphics::BackendError.new("Material vertex program #{vertex_program.try(&.name)} has no HLSL") if vertex_source.empty?
+      vertex = ShaderCache.compile(vertex_source, "vs_5_1")
       source = program ? program.hlsl : MeshShaders::MESH3D_FRAGMENT.hlsl
       raise Graphics::BackendError.new("Material program #{program.try(&.name)} has no HLSL") if source.empty?
       fragment = ShaderCache.compile(source, "ps_5_1")
@@ -366,6 +375,11 @@ module Garnet::D3D12::Execution
       elsif alpha.additive?
         target.src_blend_alpha = DX::Blend::Zero
         target.dest_blend = DX::Blend::One
+        target.dest_blend_alpha = DX::Blend::One
+      elsif alpha.multiply?
+        target.src_blend = DX::Blend::DestColor
+        target.dest_blend = DX::Blend::Zero
+        target.src_blend_alpha = DX::Blend::Zero
         target.dest_blend_alpha = DX::Blend::One
       else
         target.blend_enable = alpha.blend? ? 1 : 0

@@ -27,8 +27,7 @@ module Garnet::D3D12
   private class DynamicTextureSource < TextureSource
   end
 
-  # Owner-thread API. The initial implementation completes every submission
-  # before returning; staging memory and evicted resources are then safe to free.
+  # Owner-thread API backed by a multi-frame submission ring (`FRAMES_IN_FLIGHT`).
   class Renderer
     include Graphics::DynamicTextures(DynamicTextureSource)
     include Graphics::DrawingRenderer
@@ -76,12 +75,71 @@ module Garnet::D3D12
     @textures = {} of UInt64 => TextureEntry
     @floats = {} of UInt64 => CacheEntry(Graphics::Stream(Float32))
     @indices = {} of UInt64 => CacheEntry(Graphics::Stream(UInt32))
+    @storage_buffers = {} of UInt64 => Tuple(WeakRef(Graphics::StorageBuffer), Execution::StorageBuffer)
+    @storage_images = {} of UInt64 => Tuple(WeakRef(Graphics::StorageImage), Execution::StorageTexture)
     DEFAULT_TINT = Graphics::VertexTint.new([0xffffffff_u32])
     @closed = false
     @owner = Thread.current
 
     def initialize
       @device = Execution::Device.new
+    end
+
+    def features : Graphics::RendererFeatures
+      check
+      Graphics::RendererFeatures.modern
+    end
+
+    def dispatch_compute(pass : Graphics::ComputePass) : Nil
+      check
+      bindings = Array(Tuple(Int32, Execution::Device::ComputeResource)).new(pass.bindings.size)
+      pass.bindings.each do |binding|
+        resolved : Execution::Device::ComputeResource = case resource = binding.resource
+        in Bytes
+          resource
+        in Graphics::StorageBuffer
+          prepare_storage_buffer(resource)
+        in Graphics::StorageImage
+          prepare_storage_image(resource)
+        in Graphics::Texture
+          prepare(resource).handle
+        end
+        bindings << {binding.binding, resolved}
+      end
+      @device.dispatch_compute(pass.shader, bindings, {pass.groups_x, pass.groups_y, pass.groups_z})
+    end
+
+    def readback_storage(buffer : Graphics::StorageBuffer) : Bytes
+      check
+      @device.read_storage_buffer(prepare_storage_buffer(buffer), buffer.byte_size)
+    end
+
+    private def prepare_storage_buffer(buffer : Graphics::StorageBuffer) : Execution::StorageBuffer
+      key = buffer.object_id
+      if entry = @storage_buffers[key]?
+        if entry[0].value.try(&.same?(buffer))
+          return entry[1]
+        end
+        entry[1].close
+        @storage_buffers.delete(key)
+      end
+      native = @device.make_storage_buffer(buffer.byte_size, buffer.bytes)
+      @storage_buffers[key] = {WeakRef.new(buffer), native}
+      native
+    end
+
+    private def prepare_storage_image(image : Graphics::StorageImage) : Execution::StorageTexture
+      key = image.object_id
+      if entry = @storage_images[key]?
+        if entry[0].value.try(&.same?(image))
+          return entry[1]
+        end
+        entry[1].texture.close
+        @storage_images.delete(key)
+      end
+      native = @device.make_storage_image(image.width, image.height, image.format)
+      @storage_images[key] = {WeakRef.new(image), native}
+      native
     end
 
     # The adapter's name, such as "Microsoft Basic Render Driver" on WARP.
@@ -223,18 +281,22 @@ module Garnet::D3D12
       # native wrappers until encoding completes, even for temporary draw input.
       prepared = draws.map do |draw|
         {draw, upload(draw.mesh.positions, @floats), upload(draw.mesh.uvs, @floats),
-         upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture), draw.material.secondary_texture.try { |texture| prepare(texture) }, prepare((draw.mesh.vertex_tint || DEFAULT_TINT).texture)}
+         upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture),
+         draw.material.secondary_texture.try { |texture| prepare(texture) },
+         prepare((draw.mesh.vertex_tint || DEFAULT_TINT).texture),
+         draw.material.aux_texture.try { |texture| prepare(texture) }}
       end
       handle = nil.as(Execution::Texture?)
       begin
         handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle }, format: target.format,
           label: timing_label("2d"))
         prepared.each do |entry|
-          draw, positions, uvs, indices, native, mask_native, vertex_tint = entry
+          draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
           material = draw.material
           uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !draw.mesh.vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
-            native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint: vertex_tint.handle, blend: draw.blend,
+            native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint: vertex_tint.handle,
+            aux: aux_native.try(&.handle), blend: draw.blend,
             fragment: Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params)
         end
         @device.end_render
@@ -271,6 +333,16 @@ module Garnet::D3D12
       @device.collect
       collect_streams(@floats, 1_u8)
       collect_streams(@indices, 2_u8)
+      @storage_buffers.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].close if dead
+        dead
+      end
+      @storage_images.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].texture.close if dead
+        dead
+      end
       trim_resident_storage
     end
 
@@ -278,6 +350,10 @@ module Garnet::D3D12
       check
       clear_transient_targets
       @textures.clear
+      @storage_buffers.each_value(&.[1].close)
+      @storage_buffers.clear
+      @storage_images.each_value(&.[1].texture.close)
+      @storage_images.clear
       @device.collect
       delete_streams(@floats)
       delete_streams(@indices)
@@ -323,9 +399,11 @@ module Garnet::D3D12
     private def timing_label_3d(frame : Graphics::Frame3D) : String?
       return unless @gpu_timings.try(&.enabled?)
       case frame.output
-      in .depth? then "shadow"
-      in .mask?  then "outline"
-      in .color? then frame.clip_plane ? "reflection" : "scene"
+      in .depth?            then "shadow"
+      in .mask?             then "outline"
+      in .velocity?         then "velocity"
+      in .normal_roughness? then "normal_roughness"
+      in .color?            then frame.clip_plane ? "reflection" : "scene"
       end
     end
 
@@ -401,8 +479,8 @@ module Garnet::D3D12
     end
 
     # :nodoc:
-    # Mip chains are always built on the CPU (Direct3D 12 has no blits);
-    # accepted for API parity with the Vulkan renderer.
+    # Forces CPU mipmap generation with `Graphics::MipChain` when true;
+    # defaults to false (GPU-generated mipmaps).
     def cpu_mipmaps=(value : Bool) : Bool
       @device.cpu_mipmaps = value
     end

@@ -31,6 +31,23 @@ module Garnet::D3D12::Execution
     end
   end
 
+  # A default-heap read/write storage buffer for compute shaders.
+  class StorageBuffer < Resource
+    getter size : UInt64
+    getter handle : DX::Resource
+    property state : DX::ResourceStates
+
+    def initialize(device, @handle, @size, @state)
+      super(device)
+    end
+
+    def close
+      return if @released
+      @released = true
+      device.retire(@handle)
+    end
+  end
+
   # A committed 2D texture: sampled images, render targets and depth
   # buffers. The device tracks its resource state; between operations
   # sampled textures rest in `AllShaderResource`.
@@ -63,4 +80,7 @@ module Garnet::D3D12::Execution
       device.release_texture(self)
     end
   end
+
+  # Wrapper distinguishing a UAV storage texture binding from a sampled texture.
+  record StorageTexture, texture : Texture
 end

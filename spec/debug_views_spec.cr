@@ -140,7 +140,7 @@ describe "Direct3D 12 GPU timings" do
       timings.latest.each(&.milliseconds.should(be >= 0.0))
       timings.total_milliseconds.should be > 0.0
 
-      2.times { renderer.render(quad, DG::RenderTarget.new(8, 8)) }
+      4.times { renderer.render(quad, DG::RenderTarget.new(8, 8)) }
       timings.latest.map(&.name).should eq(["2d"])
 
       timings.enabled = false
