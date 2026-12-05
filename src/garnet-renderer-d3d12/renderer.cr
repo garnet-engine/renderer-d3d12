@@ -297,7 +297,7 @@ module Garnet::D3D12
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
             native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint: vertex_tint.handle,
             aux: aux_native.try(&.handle), blend: draw.blend,
-            fragment: Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params)
+            fragment: Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params)
         end
         @device.end_render
         if destination

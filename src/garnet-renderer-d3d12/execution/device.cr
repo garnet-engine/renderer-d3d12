@@ -75,7 +75,7 @@ module Garnet::D3D12::Execution
     @layouts = {} of Symbol => RootLayout
     # 2D pipelines by format, fragment stage and blend mode, all over
     # `layout_2d`, built on first use.
-    @pipelines_2d = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => DX::PipelineState
+    @pipelines_2d = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DStage, Graphics::DirectBlend) => DX::PipelineState
     @downsample_pipelines = {} of DX::Format => DX::PipelineState
     @compute_pipelines = {} of Tuple(String, UInt64) => Tuple(RootLayout, DX::PipelineState)
     @texture_formats = Set(Graphics::TextureFormat).new
@@ -933,10 +933,11 @@ module Garnet::D3D12::Execution
       layout(:draw2d) { Graphics::Shaders::Draw2D::HLSL_REGISTERS }
     end
 
-    private def pipeline_2d(format : Graphics::ColorFormat, stage : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : DX::PipelineState
+    private def pipeline_2d(format : Graphics::ColorFormat, stage : Graphics::Draw2DStage, mode : Graphics::DirectBlend) : DX::PipelineState
       @pipelines_2d[{format, stage, mode}] ||= begin
         vertex = ShaderCache.compile(Graphics::Shaders::Draw2D::DRAW2D_VERTEX.hlsl, "vs_5_1")
-        fragment = ShaderCache.compile(stage.shader.hlsl, "ps_5_1")
+        hlsl = stage.is_a?(Graphics::Fragment2D) ? stage.hlsl : stage.shader.hlsl
+        fragment = ShaderCache.compile(hlsl, "ps_5_1")
         desc = DX::GraphicsPipelineDesc.new(layout_2d.signature, vertex, fragment)
         desc.input_layout = [DX::InputElement.new("TEXCOORD", DX::Format::R32G32Float, 0_u32, 0_u32, 0_u32),
                              DX::InputElement.new("TEXCOORD", DX::Format::R32G32Float, 0_u32, 1_u32, 1_u32)]
@@ -996,7 +997,7 @@ module Garnet::D3D12::Execution
     # empty for a stage without one, which leaves its root view unset).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes,
              sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, aux : Texture? = nil,
-             blend = Graphics::DirectBlend::SourceOver, fragment = Graphics::Draw2DFragment::Draw,
+             blend = Graphics::DirectBlend::SourceOver, fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw,
              params : Bytes = Bytes.empty)
       check
       output = @active_output || raise Graphics::Error.new("No active render pass")
