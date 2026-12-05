@@ -172,6 +172,34 @@ describe "Garnet::D3D12::Renderer Tier 1 Graphics" do
       pr, pg, pb = center_rgb(post_img)
       pb.should be > pr
       pg.should be > pr
+
+      # GPU MorphTarget3D vertex displacement
+      offscreen_pos = GD::Stream(Float32).new([
+        5_f32, -1_f32, 0_f32, 7_f32, -1_f32, 0_f32, 7_f32, 1_f32, 0_f32, 5_f32, 1_f32, 0_f32,
+      ])
+      shift_delta = GD::Stream(Float32).new([
+        -6_f32, 0_f32, 0_f32, -6_f32, 0_f32, 0_f32, -6_f32, 0_f32, 0_f32, -6_f32, 0_f32, 0_f32,
+      ])
+      morph_mesh = GD::Mesh3D.new(offscreen_pos, GD::Stream(UInt32).new([0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32]),
+        morph_targets: [GD::MorphTarget3D.new(shift_delta)])
+      unlit_white = GD::Material3D.new(unlit: true, tint: Garnet::Color::WHITE)
+      f_unmorphed = GD::Frame3D.new([GD::Draw3D.new(morph_mesh, Garnet::Math::Mat4.identity, material: unlit_white, morph_weights: [0_f32])],
+        vp, GD::RenderTarget.new(32, 32), Garnet::Color::BLACK, environment: env, eye: eye)
+      center_rgb(renderer.readback(renderer.render(f_unmorphed)))[0].should eq(0_u8)
+      f_morphed = GD::Frame3D.new([GD::Draw3D.new(morph_mesh, Garnet::Math::Mat4.identity, material: unlit_white, morph_weights: [1_f32])],
+        vp, GD::RenderTarget.new(32, 32), Garnet::Color::BLACK, environment: env, eye: eye)
+      center_rgb(renderer.readback(renderer.render(f_morphed)))[0].should be > 200_u8
+
+      # Box-projected cubemap ReflectionProbe3D
+      cube = GD::CubeMapData.solid(2, Garnet::Color.new(0_f32, 0.3_f32, 1_f32, 1_f32))
+      refl_probe = GD::ReflectionProbe3D.new(bounds, cubemap: cube, intensity: 1.5_f32)
+      mirror = GD::Material3D.new(physical: GD::PhysicalMaterial3D.new(metallic: 1_f32, roughness: 0.05_f32))
+      refl_frame = GD::Frame3D.new([GD::Draw3D.new(mesh, Garnet::Math::Mat4.identity, material: mirror)],
+        vp, GD::RenderTarget.new(32, 32), Garnet::Color::BLACK, environment: env, eye: eye)
+      refl_frame.reflection_probe = refl_probe
+      rr, _rg, rb = center_rgb(renderer.readback(renderer.render(refl_frame)))
+      rb.should be > 150_u8
+      rr.should be < 20_u8
     ensure
       renderer.close
     end
