@@ -290,7 +290,7 @@ module Garnet::D3D12::Execution
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), lightmap : Texture?, lightmap_sampler : Graphics::Sampler3D,
                 format : Graphics::ColorFormat, program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None, *, probe_volume : Texture? = nil, cluster_data : Texture? = nil,
-                vertex : Graphics::Vertex3D? = nil) : Nil
+                vertex : Graphics::Vertex3D? = nil, morph_targets : Texture? = nil) : Nil
       draw = batch.draw
       material = draw.material
       layout = layout_3d
@@ -318,12 +318,13 @@ module Garnet::D3D12::Execution
       textures[bindings["specularImage"]] = specular
       textures[bindings["sceneDepthImage"]] = scene
       samplers = {
-        bindings["base"]             => sampler_3d(material.sampler.for_levels(texture.levels)),
-        bindings["shadowImage"]      => NEAREST,
-        bindings["specularImage"]    => sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)),
-        bindings["sceneDepthImage"]  => NEAREST,
-        bindings["probeVolumeImage"] => LINEAR,
-        bindings["clusterDataImage"] => NEAREST,
+        bindings["base"]              => sampler_3d(material.sampler.for_levels(texture.levels)),
+        bindings["shadowImage"]       => NEAREST,
+        bindings["specularImage"]     => sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)),
+        bindings["sceneDepthImage"]   => NEAREST,
+        bindings["probeVolumeImage"]  => LINEAR,
+        bindings["clusterDataImage"]  => NEAREST,
+        bindings["morphTargetsImage"] => NEAREST,
       }
       maps.each_with_index do |(map, settings), index|
         textures[bindings[PHYSICAL_MAPS_3D[index]]] = map
@@ -335,6 +336,7 @@ module Garnet::D3D12::Execution
       end
       textures[bindings["probeVolumeImage"]] = probe_volume if probe_volume
       textures[bindings["clusterDataImage"]] = cluster_data if cluster_data
+      textures[bindings["morphTargetsImage"]] = morph_targets if morph_targets
       textures.each { |value| value.try { |sampled| transition(list, sampled, DX::ResourceStates::AllShaderResource) unless sampled.depth? } }
       bind_textures(list, layout, textures)
       bind_samplers(list, layout, samplers)

@@ -16,7 +16,8 @@ module Garnet::D3D12
         phases = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(batches) : {batches, [] of Graphics::DrawBatch3D}
         split = phases[0].size
         lighting = frame.environment.uniforms(frame.eye)
-        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        refl_probe = frame.active_reflection_probe
+        specular = prepare(refl_probe.try(&.environment) || frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
         extra_tex = frame.environment.extra_lights_texture
         extra_count = frame.environment.extra_light_count
         cluster_texture = prepare(extra_tex || Graphics::Drawing.white)
@@ -28,7 +29,7 @@ module Garnet::D3D12
           shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
           clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: false,
           debug_view: frame.debug_view, previous_view_projection: frame.previous_view_projection,
-          probe_volume: frame.probe_volume, extra_light_count: extra_count)
+          probe_volume: frame.probe_volume, extra_light_count: extra_count, reflection_probe: refl_probe)
         debug = Execution::Device::DebugMode3D.for(frame.debug_view)
         target = frame.target
         draws = (phases[0] + phases[1]).map do |batch|
@@ -54,7 +55,8 @@ module Garnet::D3D12
           parameters = (program || vertex) && material.parameters.try(&.bytes)
           maps = material.physical_maps.map { |map| {prepare(map.try(&.texture) || Graphics::Drawing.white).handle,
                                                      map.try(&.sampler) || Graphics::Sampler3D.new} }.to_a
-          {batch, block, parameters, streams, upload(mesh.indices, @indices), texture, maps, program, vertex}
+          morph_tex = mesh.morph_atlas_texture.try { |atlas| prepare(atlas).handle }
+          {batch, block, parameters, streams, upload(mesh.indices, @indices), texture, maps, program, vertex, morph_tex}
         end
         @device.zero_vertices_3d(draws.max_of?(&.[0].draw.mesh.vertex_count) || 1)
         samples = @device.supported_msaa_3d(frame.msaa, reads_depth: !edges.nil? || !ssao.nil? || needs_scene_depth)
@@ -80,7 +82,7 @@ module Garnet::D3D12
             end
             next
           end
-          draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program, vertex), index|
+          draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program, vertex, morph_tex), index|
             next if (phase == 0) != (index < split)
             lightmap_texture = nil
             lightmap_sampler = Graphics::Sampler3D.new
@@ -90,7 +92,8 @@ module Garnet::D3D12
             end
             @device.draw_3d(list, batch, block, parameters, streams, indices, texture.handle,
               shadow_texture.handle, specular.handle, maps, lightmap_texture, lightmap_sampler, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
-              debug: debug, probe_volume: probe_texture.handle, cluster_data: cluster_texture.handle, vertex: vertex)
+              debug: debug, probe_volume: probe_texture.handle, cluster_data: cluster_texture.handle, vertex: vertex,
+              morph_targets: morph_tex)
           end
         end
         info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
