@@ -32,7 +32,7 @@ module Garnet::D3D12::Execution
       desc = back.desc
       layout = layout_with_static_sampler(:present, InternalShaders::PRESENT_REGISTERS)
       pipeline = present_pipeline(presentation.view_format, layout)
-      command do |list|
+      command(wait: true) do |list|
         transition(list, texture, DX::ResourceStates::AllShaderResource)
         list.transition(back, DX::ResourceStates::Present, DX::ResourceStates::RenderTarget)
         list.set_render_targets([presentation.render_target_view])

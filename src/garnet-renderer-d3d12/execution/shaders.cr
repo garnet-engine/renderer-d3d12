@@ -13,11 +13,15 @@ module Garnet::D3D12::Execution
     # Root parameter of the `t` table and its descriptor count (0 without one).
     getter srv_parameter = -1
     getter srv_count = 0
+    # Root parameter of the `u` table and its descriptor count (0 without one).
+    getter uav_parameter = -1
+    getter uav_count = 0
     # Root parameter index of each `s` register.
     getter samplers = {} of Int32 => Int32
 
     def initialize(device : DX::Device, registers : Enumerable(Register),
-                   static_samplers = [] of DX::StaticSamplerDesc)
+                   static_samplers = [] of DX::StaticSamplerDesc,
+                   flags : DX::RootSignatureFlags = DX::RootSignatureFlags::AllowInputAssemblerInputLayout)
       parameters = [] of DX::RootParameter
       registers.select { |register| register[1] == :cbv }.map(&.[2]).uniq!.sort!.each do |index|
         @cbvs[index] = parameters.size
@@ -29,11 +33,17 @@ module Garnet::D3D12::Execution
         @srv_parameter = parameters.size
         parameters << DX::RootParameter.table([DX::DescriptorRange.new(DX::DescriptorRangeType::Srv, @srv_count.to_u32, 0_u32)])
       end
+      uavs = registers.select { |register| register[1] == :uav }.map(&.[2])
+      unless uavs.empty?
+        @uav_count = uavs.max + 1
+        @uav_parameter = parameters.size
+        parameters << DX::RootParameter.table([DX::DescriptorRange.new(DX::DescriptorRangeType::Uav, @uav_count.to_u32, 0_u32)])
+      end
       registers.select { |register| register[1] == :sampler }.map(&.[2]).uniq!.sort!.each do |index|
         @samplers[index] = parameters.size
         parameters << DX::RootParameter.table([DX::DescriptorRange.new(DX::DescriptorRangeType::Sampler, 1_u32, index.to_u32)])
       end
-      @signature = device.create_root_signature(DX::RootSignatureDesc.new(parameters, static_samplers))
+      @signature = device.create_root_signature(DX::RootSignatureDesc.new(parameters, static_samplers, flags))
     end
 
     def close : Nil
@@ -89,6 +99,7 @@ module Garnet::D3D12::Execution
       HLSL
 
     PRESENT_REGISTERS       = [{"image", :srv, 0, 0}] of RootLayout::Register
+    DOWNSAMPLE_REGISTERS    = [{"image", :srv, 0, 0}] of RootLayout::Register
     RESOLVE_DEPTH_REGISTERS = [{"depthSamples", :srv, 1, 0}] of RootLayout::Register
   end
 end

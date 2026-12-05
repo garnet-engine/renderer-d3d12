@@ -1,9 +1,50 @@
 module Garnet::D3D12::Execution
-  # Owns a Direct3D 12 device, its direct queue and the one command list
-  # the renderer records into. Every submission completes before the call
-  # that made it returns, so staging memory, descriptors and released
-  # resources are safe to reuse afterwards.
+  # Owns a Direct3D 12 device, its direct queue, command list and a multi-frame
+  # submission ring (`FRAMES_IN_FLIGHT` slots) so submissions overlap on the GPU
+  # without per-draw fence stalls. Staging arenas, shader-visible descriptors
+  # and retired COM objects are reclaimed once their slot's fence completes.
   class Device
+    FRAMES_IN_FLIGHT = 3
+
+    alias ComputeResource = Bytes | StorageBuffer | Texture | StorageTexture
+
+    private class FrameSlot
+      getter allocator : DX::CommandAllocator
+      getter ring : DescriptorRing
+      getter uploads : UploadArena
+      getter retired = [] of DX::COMObject
+      getter freed_srvs = [] of Int32
+      getter freed_rtvs = [] of Int32
+      getter freed_dsvs = [] of Int32
+      property fence_value = 0_u64
+
+      def initialize(device : DX::Device)
+        @allocator = device.create_command_allocator
+        @ring = DescriptorRing.new(device)
+        @uploads = UploadArena.new(device)
+      end
+
+      def reclaim(srv_heap : CPUDescriptors, rtv_heap : CPUDescriptors, dsv_heap : CPUDescriptors) : Nil
+        @ring.reset
+        @uploads.reset
+        @retired.each(&.release)
+        @retired.clear
+        @freed_srvs.each { |slot| srv_heap.free(slot) }
+        @freed_srvs.clear
+        @freed_rtvs.each { |slot| rtv_heap.free(slot) }
+        @freed_rtvs.clear
+        @freed_dsvs.each { |slot| dsv_heap.free(slot) }
+        @freed_dsvs.clear
+      end
+
+      def close(srv_heap : CPUDescriptors, rtv_heap : CPUDescriptors, dsv_heap : CPUDescriptors) : Nil
+        reclaim(srv_heap, rtv_heap, dsv_heap)
+        @ring.close
+        @uploads.close
+        @allocator.release
+      end
+    end
+
     getter? closed = false
     getter native : DX::Device
     getter queue : DX::CommandQueue
@@ -11,33 +52,32 @@ module Garnet::D3D12::Execution
     # Whether the device runs on WARP, the software rasteriser.
     getter? warp : Bool
     getter max_anisotropy = 16_f32
-    # :nodoc:
-    # Mip chains are always built on the CPU with `Graphics::MipChain`
-    # (Direct3D 12 has no blits); kept for API parity with the Vulkan renderer.
-    property? cpu_mipmaps = true
+    # When false (the default), mip chains are generated on the GPU via
+    # hardware-filtered downsample passes; set true to force `Graphics::MipChain`.
+    property? cpu_mipmaps = false
 
-    @allocator : DX::CommandAllocator
+    @slots : Array(FrameSlot)
+    @slot_index = 0
     @list : DX::GraphicsCommandList
     @fence : DX::Fence
     @event : DX::Event
     @fence_value = 0_u64
     @recording = false
     @owner = Thread.current
-    # Objects released once the submission being recorded completes.
-    @retired = [] of DX::COMObject
     # Resource states changed while recording, restored if it is abandoned.
     @state_log = [] of Tuple(Texture, DX::ResourceStates)
+    @storage_state_log = [] of Tuple(StorageBuffer, DX::ResourceStates)
     @srv_heap : CPUDescriptors
     @rtv_heap : CPUDescriptors
     @dsv_heap : CPUDescriptors
-    @ring : DescriptorRing
     @samplers : SamplerHeap?
-    @uploads : UploadArena
     @null_srv : Int32
     @layouts = {} of Symbol => RootLayout
     # 2D pipelines by format, fragment stage and blend mode, all over
     # `layout_2d`, built on first use.
     @pipelines_2d = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => DX::PipelineState
+    @downsample_pipelines = {} of DX::Format => DX::PipelineState
+    @compute_pipelines = {} of Tuple(String, UInt64) => Tuple(RootLayout, DX::PipelineState)
     @texture_formats = Set(Graphics::TextureFormat).new
     # The active 2D pass: its output, format and timing.
     @active_output : Texture?
@@ -62,21 +102,23 @@ module Garnet::D3D12::Execution
         factory.release
       end
       @queue = @native.create_command_queue
-      @allocator = @native.create_command_allocator
-      @list = @native.create_command_list(@allocator)
+      @slots = Array(FrameSlot).new(FRAMES_IN_FLIGHT) { FrameSlot.new(@native) }
+      @list = @native.create_command_list(@slots[0].allocator)
       @list.close
       @fence = @native.create_fence
       @event = DX::Event.new
       @srv_heap = CPUDescriptors.new(@native, DX::DescriptorHeapType::CbvSrvUav)
       @rtv_heap = CPUDescriptors.new(@native, DX::DescriptorHeapType::Rtv)
       @dsv_heap = CPUDescriptors.new(@native, DX::DescriptorHeapType::Dsv)
-      @ring = DescriptorRing.new(@native)
-      @uploads = UploadArena.new(@native)
       @null_srv = @srv_heap.allocate
       @native.create_shader_resource_view(nil, @srv_heap.handle(@null_srv), srv_desc(DX::Format::R8G8B8A8Unorm, 1))
       @samplers = SamplerHeap.new(self)
       @texture_formats = detect_texture_formats
       @timestamp_frequency = @queue.timestamp_frequency
+    end
+
+    private def current_slot : FrameSlot
+      @slots[@slot_index]
     end
 
     private def samplers : SamplerHeap
@@ -123,8 +165,10 @@ module Garnet::D3D12::Execution
 
     # --- Submission -------------------------------------------------------
 
-    # Records commands in the block, submits them and waits for the GPU.
-    def command(& : DX::GraphicsCommandList ->)
+    # Records commands in the block and submits them to the direct queue.
+    # Waits for GPU completion only when *wait* is true or when reusing an
+    # in-flight frame slot.
+    def command(*, wait : Bool = false, & : DX::GraphicsCommandList ->)
       list = begin_list
       begin
         yield list
@@ -132,7 +176,7 @@ module Garnet::D3D12::Execution
         abandon_list
         raise error
       end
-      submit
+      submit(wait: wait)
     end
 
     # Whether a command list is being recorded.
@@ -143,38 +187,66 @@ module Garnet::D3D12::Execution
     private def begin_list : DX::GraphicsCommandList
       check
       raise Graphics::Error.new("Direct3D 12 command list already recording") if @recording
-      @allocator.reset
-      @list.reset(@allocator)
+      slot = current_slot
+      wait_for_fence(slot.fence_value) if slot.fence_value > 0
+      slot.reclaim(@srv_heap, @rtv_heap, @dsv_heap)
+      slot.fence_value = 0_u64
+      slot.allocator.reset
+      @list.reset(slot.allocator)
       @recording = true
       bind_heaps
       @list
     end
 
     private def bind_heaps : Nil
-      @list.set_descriptor_heaps([@ring.heap, samplers.heap])
+      @list.set_descriptor_heaps([current_slot.ring.heap, samplers.heap])
     end
 
-    private def submit : Nil
+    private def submit(*, wait : Bool = false) : Nil
+      slot = current_slot
       @list.close
       @queue.execute(@list)
-      wait_idle
-    ensure
-      finish_list
+      @fence_value += 1
+      @queue.signal(@fence, @fence_value)
+      slot.fence_value = @fence_value
+      @recording = false
+      @state_log.clear
+      @storage_state_log.clear
+      @slot_index = (@slot_index + 1) % FRAMES_IN_FLIGHT
+      if wait
+        wait_idle
+      else
+        reclaim_completed_slots
+      end
     end
 
     private def abandon_list : Nil
       @list.close rescue nil
       @state_log.reverse_each { |texture, state| texture.state = state }
-      finish_list
-    end
-
-    private def finish_list : Nil
+      @storage_state_log.reverse_each { |buffer, state| buffer.state = state }
       @recording = false
       @state_log.clear
-      @ring.reset
-      @uploads.reset
-      @retired.each(&.release)
-      @retired.clear
+      @storage_state_log.clear
+      current_slot.reclaim(@srv_heap, @rtv_heap, @dsv_heap)
+    end
+
+    private def wait_for_fence(target : UInt64) : Nil
+      return if target == 0 || @fence.completed_value >= target
+      @fence.set_event_on_completion(target, @event)
+      handle = @event.to_unsafe
+      GCRuntime.blocking { LibD3D12Kernel.wait_for_single_object(handle, LibD3D12Kernel::INFINITE) }
+      reason = @native.device_removed_reason
+      @native.check(reason, "Direct3D 12 submission") if reason < 0
+    end
+
+    private def reclaim_completed_slots : Nil
+      completed = @fence.completed_value
+      @slots.each_with_index do |slot, index|
+        next if @recording && index == @slot_index
+        next if slot.fence_value == 0 || slot.fence_value > completed
+        slot.reclaim(@srv_heap, @rtv_heap, @dsv_heap)
+        slot.fence_value = 0_u64
+      end
     end
 
     # Waits until the queue has finished every submission, outside the
@@ -183,19 +255,23 @@ module Garnet::D3D12::Execution
     def wait_idle : Nil
       @fence_value += 1
       @queue.signal(@fence, @fence_value)
-      if @fence.completed_value < @fence_value
-        @fence.set_event_on_completion(@fence_value, @event)
-        handle = @event.to_unsafe
-        GCRuntime.blocking { LibD3D12Kernel.wait_for_single_object(handle, LibD3D12Kernel::INFINITE) }
-      end
-      reason = @native.device_removed_reason
-      @native.check(reason, "Direct3D 12 submission") if reason < 0
+      wait_for_fence(@fence_value)
+      reclaim_completed_slots
     end
 
-    # Releases *object* now, or after the submission being recorded.
+    # Returns the slot whose completion guarantees all prior GPU work is done,
+    # or `nil` when the queue is already idle and not recording.
+    private def retirement_slot : FrameSlot?
+      return current_slot if @recording
+      return if @fence.completed_value >= @fence_value
+      @slots[(@slot_index - 1) % FRAMES_IN_FLIGHT]
+    end
+
+    # Releases *object* now if the GPU is idle, or after the newest in-flight
+    # submission completes.
     def retire(object : DX::COMObject) : Nil
-      if @recording
-        @retired << object
+      if slot = retirement_slot
+        slot.retired << object
       else
         object.release
       end
@@ -209,6 +285,14 @@ module Garnet::D3D12::Execution
       texture.state = state
     end
 
+    # Records a transition of *buffer* to *state* (no-op when it is there).
+    def transition_storage(list : DX::GraphicsCommandList, buffer : StorageBuffer, state : DX::ResourceStates) : Nil
+      return if buffer.state == state
+      @storage_state_log << {buffer, buffer.state}
+      list.transition(buffer.handle, buffer.state, state)
+      buffer.state = state
+    end
+
     # --- Buffers ----------------------------------------------------------
 
     def upload_buffer(bytes : Bytes) : Buffer
@@ -217,7 +301,7 @@ module Garnet::D3D12::Execution
       resource = @native.create_buffer(bytes.size, DX::HeapType::Default, DX::ResourceStates::CopyDest)
       begin
         command do |list|
-          staging = @uploads.write(bytes, 16)
+          staging = current_slot.uploads.write(bytes, 16)
           list.copy_buffer_region(resource, 0, staging.resource, staging.offset, bytes.size)
           list.transition(resource, DX::ResourceStates::CopyDest,
             DX::ResourceStates::VertexAndConstantBuffer | DX::ResourceStates::IndexBuffer)
@@ -229,6 +313,186 @@ module Garnet::D3D12::Execution
       Buffer.new(self, resource, bytes.size.to_u64)
     end
 
+    # --- Compute & storage ------------------------------------------------
+
+    def make_storage_buffer(byte_size : Int32, bytes : Bytes?) : StorageBuffer
+      check
+      size = {byte_size, 4}.max
+      aligned = (size + 3) // 4 * 4
+      initial_state = (bytes && !bytes.empty?) ? DX::ResourceStates::CopyDest : DX::ResourceStates::UnorderedAccess
+      resource = @native.create_buffer(aligned, DX::HeapType::Default, initial_state, DX::ResourceFlags::AllowUnorderedAccess)
+      buf = StorageBuffer.new(self, resource, aligned.to_u64, initial_state)
+      if bytes && !bytes.empty?
+        begin
+          command do |list|
+            staging = current_slot.uploads.write(bytes, 16)
+            list.copy_buffer_region(resource, 0, staging.resource, staging.offset, bytes.size)
+            transition_storage(list, buf, DX::ResourceStates::UnorderedAccess)
+          end
+        rescue error
+          buf.close
+          raise error
+        end
+      end
+      buf
+    end
+
+    def read_storage_buffer(buffer : StorageBuffer, byte_size : Int32) : Bytes
+      check_resource(buffer)
+      raise Graphics::Error.new("Storage readback during a render pass") if @active_output
+      size = {byte_size, buffer.size.to_i32}.min
+      readback = @native.create_buffer(buffer.size, DX::HeapType::Readback)
+      begin
+        command(wait: true) do |list|
+          previous = buffer.state
+          transition_storage(list, buffer, DX::ResourceStates::CopySource)
+          list.copy_buffer_region(readback, 0, buffer.handle, 0, size)
+          transition_storage(list, buffer, previous)
+        end
+        readback.read(size)
+      ensure
+        readback.release
+      end
+    end
+
+    def make_storage_image(width : Int32, height : Int32, format : Graphics::ColorFormat) : StorageTexture
+      check
+      native_format = color_format(format)
+      resource = @native.create_texture_2d(width, height, native_format, flags: DX::ResourceFlags::AllowUnorderedAccess,
+        initial_state: DX::ResourceStates::UnorderedAccess)
+      srv = @srv_heap.allocate
+      @native.create_shader_resource_view(resource, @srv_heap.handle(srv), srv_desc(native_format, 1))
+      StorageTexture.new(Texture.new(self, resource, native_format, width, height, DX::ResourceStates::UnorderedAccess, srv))
+    end
+
+    def dispatch_compute(shader : Graphics::ComputeShader, bindings : Array(Tuple(Int32, ComputeResource)),
+                         groups : Tuple(Int32, Int32, Int32)) : Nil
+      check
+      raise Graphics::Error.new("Compute dispatch during a render pass") if @active_output
+      raise Graphics::BackendError.new("Compute shader #{shader.name} has no HLSL") if shader.hlsl.empty?
+      layout, pipeline = compute_pipeline(shader)
+      by_slot = {} of Int32 => ComputeResource
+      bindings.each { |(slot, res)| by_slot[slot] = res }
+      command do |list|
+        list.set_compute_root_signature(layout.signature)
+        list.set_pipeline_state(pipeline)
+        layout.cbvs.each do |register, param|
+          if raw = by_slot[register]?.as?(Bytes)
+            address = current_slot.uploads.write(raw).address
+            list.set_compute_root_constant_buffer_view(param, address)
+          end
+        end
+        bind_compute_srvs(list, layout, by_slot) if layout.srv_count > 0
+        bind_compute_uavs(list, layout, by_slot) if layout.uav_count > 0
+        bind_compute_samplers(list, layout) unless layout.samplers.empty?
+        list.dispatch(groups[0], groups[1], groups[2])
+        list.resource_barrier(DX.uav_barrier)
+      end
+    end
+
+    private def bind_compute_srvs(list : DX::GraphicsCommandList, layout : RootLayout,
+                                  by_slot : Hash(Int32, ComputeResource)) : Nil
+      first = current_slot.ring.allocate(layout.srv_count)
+      bind_heaps if current_slot.ring.switched?
+      layout.srv_count.times do |index|
+        dest = current_slot.ring.heap.cpu_handle(first + index)
+        case res = by_slot[index]?
+        when StorageBuffer
+          check_resource(res)
+          transition_storage(list, res, DX::ResourceStates::NonPixelShaderResource)
+          @native.create_shader_resource_view(res.handle, dest, raw_buffer_srv_desc(res.size))
+        when Texture
+          check_resource(res)
+          transition(list, res, DX::ResourceStates::AllShaderResource)
+          @native.copy_descriptors(1, dest, @srv_heap.handle(res.srv), DX::DescriptorHeapType::CbvSrvUav)
+        when StorageTexture
+          check_resource(res.texture)
+          transition(list, res.texture, DX::ResourceStates::AllShaderResource)
+          @native.copy_descriptors(1, dest, @srv_heap.handle(res.texture.srv), DX::DescriptorHeapType::CbvSrvUav)
+        else
+          @native.copy_descriptors(1, dest, @srv_heap.handle(@null_srv), DX::DescriptorHeapType::CbvSrvUav)
+        end
+      end
+      list.set_compute_root_descriptor_table(layout.srv_parameter, current_slot.ring.heap.gpu_handle(first))
+    end
+
+    private def bind_compute_uavs(list : DX::GraphicsCommandList, layout : RootLayout,
+                                  by_slot : Hash(Int32, ComputeResource)) : Nil
+      first = current_slot.ring.allocate(layout.uav_count)
+      bind_heaps if current_slot.ring.switched?
+      layout.uav_count.times do |index|
+        dest = current_slot.ring.heap.cpu_handle(first + index)
+        case res = by_slot[index]?
+        when StorageBuffer
+          check_resource(res)
+          transition_storage(list, res, DX::ResourceStates::UnorderedAccess)
+          @native.create_unordered_access_view(res.handle, dest, raw_buffer_uav_desc(res.size))
+        when StorageTexture
+          check_resource(res.texture)
+          transition(list, res.texture, DX::ResourceStates::UnorderedAccess)
+          @native.create_unordered_access_view(res.texture.handle, dest, tex2d_uav_desc(res.texture.format))
+        else
+          @native.create_unordered_access_view(nil, dest, raw_buffer_uav_desc(4_u64))
+        end
+      end
+      list.set_compute_root_descriptor_table(layout.uav_parameter, current_slot.ring.heap.gpu_handle(first))
+    end
+
+    private def bind_compute_samplers(list : DX::GraphicsCommandList, layout : RootLayout) : Nil
+      registers = layout.samplers.keys
+      indices = samplers.indices(registers.map { NEAREST })
+      bind_heaps if samplers.switched?
+      registers.each_with_index do |register, position|
+        list.set_compute_root_descriptor_table(layout.samplers[register], samplers.heap.gpu_handle(indices[position]))
+      end
+    end
+
+    private def compute_pipeline(shader : Graphics::ComputeShader) : Tuple(RootLayout, DX::PipelineState)
+      key = {shader.name, shader.hlsl.hash}
+      @compute_pipelines[key] ||= begin
+        registers = parse_hlsl_registers(shader.hlsl)
+        layout = RootLayout.new(@native, registers, flags: DX::RootSignatureFlags::None)
+        bytecode = ShaderCache.compile(shader.hlsl, "cs_5_1", "main")
+        pipeline = @native.create_compute_pipeline_state(layout.signature, bytecode)
+        {layout, pipeline}
+      end
+    end
+
+    private def parse_hlsl_registers(source : String) : Array(RootLayout::Register)
+      registers = [] of RootLayout::Register
+      source.scan(/register\(\s*([btus])(\d+)/) do |match|
+        kind = case match[1]
+               when "b" then :cbv
+               when "t" then :srv
+               when "u" then :uav
+               else          :sampler
+               end
+        registers << {"reg_#{match[1]}#{match[2]}", kind, match[2].to_i, 0}
+      end
+      registers
+    end
+
+    private def raw_buffer_srv_desc(byte_size : UInt64) : LibDX::ShaderResourceViewDesc
+      view = LibDX::ShaderResourceViewUnion.new
+      view.buffer = LibDX::BufferSRV.new(first_element: 0_u64, num_elements: (byte_size // 4).to_u32,
+        structure_byte_stride: 0_u32, flags: DX::BufferSRVFlags::Raw)
+      LibDX::ShaderResourceViewDesc.new(format: DX::Format::R32Typeless, view_dimension: DX::SRVDimension::Buffer,
+        shader_4_component_mapping: LibDX::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, view: view)
+    end
+
+    private def raw_buffer_uav_desc(byte_size : UInt64) : LibDX::UnorderedAccessViewDesc
+      view = LibDX::UnorderedAccessViewUnion.new
+      view.buffer = LibDX::BufferUAV.new(first_element: 0_u64, num_elements: (byte_size // 4).to_u32,
+        structure_byte_stride: 0_u32, counter_offset_in_bytes: 0_u64, flags: DX::BufferUAVFlags::Raw)
+      LibDX::UnorderedAccessViewDesc.new(format: DX::Format::R32Typeless, view_dimension: DX::UAVDimension::Buffer, view: view)
+    end
+
+    private def tex2d_uav_desc(format : DX::Format) : LibDX::UnorderedAccessViewDesc
+      view = LibDX::UnorderedAccessViewUnion.new
+      view.texture_2d = LibDX::Tex2DUAV.new(mip_slice: 0_u32, plane_slice: 0_u32)
+      LibDX::UnorderedAccessViewDesc.new(format: format, view_dimension: DX::UAVDimension::Texture2D, view: view)
+    end
+
     # --- Textures ---------------------------------------------------------
 
     MAX_EXTENT = 16384
@@ -236,20 +500,26 @@ module Garnet::D3D12::Execution
     PARAMS_REGISTER_2D = Graphics::Draw2DUniforms::PARAMS_BINDING
 
     # Creates a texture in *format* (RGBA8 by default, sRGB per *srgb*;
-    # RGBA16F with *hdr*), with a shader resource view and, for a *target*,
-    # render target support. It starts in *state*.
+    # RGBA16F with *hdr*), with a shader resource view and, for a *target* or
+    # *allow_rt*, render target support. It starts in *state*.
     def allocate_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1,
-                         format : DX::Format? = nil, state = DX::ResourceStates::AllShaderResource) : Texture
+                         format : DX::Format? = nil, state = DX::ResourceStates::AllShaderResource,
+                         allow_rt : Bool = false) : Texture
       if width <= 0 || height <= 0 || width > MAX_EXTENT || height > MAX_EXTENT
         raise ArgumentError.new("Texture extent exceeds Direct3D 12 device/profile limit")
       end
-      format ||= hdr ? DX::Format::R16G16B16A16Float : srgb && !target ? DX::Format::R8G8B8A8UnormSrgb : DX::Format::R8G8B8A8Unorm
-      flags = target ? DX::ResourceFlags::AllowRenderTarget : DX::ResourceFlags::None
+      format ||= default_texture_format(srgb, target, hdr)
+      flags = (target || allow_rt) ? DX::ResourceFlags::AllowRenderTarget : DX::ResourceFlags::None
       clear = target ? DX.clear_color(format, 0, 0, 0, 0) : nil
       resource = @native.create_texture_2d(width, height, format, mip_levels: levels, flags: flags, initial_state: state, clear_value: clear)
       srv = @srv_heap.allocate
       @native.create_shader_resource_view(resource, @srv_heap.handle(srv), srv_desc(format, levels))
       Texture.new(self, resource, format, width, height, state, srv, levels)
+    end
+
+    private def default_texture_format(srgb : Bool, target : Bool, hdr : Bool) : DX::Format
+      return DX::Format::R16G16B16A16Float if hdr
+      srgb && !target ? DX::Format::R8G8B8A8UnormSrgb : DX::Format::R8G8B8A8Unorm
     end
 
     # A multisampled color or depth attachment, or a single-sampled depth
@@ -279,19 +549,27 @@ module Garnet::D3D12::Execution
       Texture.new(self, resource, DX::Format::R32Typeless, width, height, DX::ResourceStates::AllShaderResource, srv)
     end
 
-    # Frees *texture*'s views and releases it (after the current submission).
+    # Frees *texture*'s views and releases it once in-flight submissions finish.
     def release_texture(texture : Texture) : Nil
       return if @closed
-      @srv_heap.free(texture.srv)
-      @rtv_heap.free(texture.rtv)
-      @dsv_heap.free(texture.dsv)
-      retire(texture.handle)
+      if slot = retirement_slot
+        slot.freed_srvs << texture.srv if texture.srv >= 0
+        slot.freed_rtvs << texture.rtv if texture.rtv >= 0
+        slot.freed_dsvs << texture.dsv if texture.dsv >= 0
+        slot.retired << texture.handle
+      else
+        @srv_heap.free(texture.srv)
+        @rtv_heap.free(texture.rtv)
+        @dsv_heap.free(texture.dsv)
+        texture.handle.release
+      end
     end
 
-    private def srv_desc(format : DX::Format, levels : Int32, samples = 1) : LibDX::ShaderResourceViewDesc
+    private def srv_desc(format : DX::Format, levels : Int32, samples = 1, most_detailed : Int32 = 0) : LibDX::ShaderResourceViewDesc
       view = LibDX::ShaderResourceViewUnion.new
       dimension = samples > 1 ? DX::SRVDimension::Texture2DMS : DX::SRVDimension::Texture2D
-      view.texture_2d = LibDX::Tex2DSRV.new(most_detailed_mip: 0, mip_levels: levels.to_u32, plane_slice: 0, resource_min_lod_clamp: 0) if samples == 1
+      view.texture_2d = LibDX::Tex2DSRV.new(most_detailed_mip: most_detailed.to_u32, mip_levels: levels.to_u32,
+        plane_slice: 0, resource_min_lod_clamp: 0) if samples == 1
       LibDX::ShaderResourceViewDesc.new(format: format, view_dimension: dimension,
         shader_4_component_mapping: LibDX::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, view: view)
     end
@@ -326,14 +604,20 @@ module Garnet::D3D12::Execution
       @dsv_heap.handle(texture.dsv)
     end
 
-    # Uploads level 0 and, with *levels* > 1, the rest of the chain built
-    # on the CPU.
+    # Uploads level 0 and, with *levels* > 1, generates the mip chain on the
+    # GPU (or on the CPU when `#cpu_mipmaps?` is true).
     def upload_texture(width : Int32, height : Int32, srgb : Bool, bytes : Bytes, levels = 1) : Texture
       check
       raise ArgumentError.new("Pixel extent mismatch") unless bytes.size.to_i64 == width.to_i64 * height * 4
-      output = allocate_texture(width, height, srgb, target: false, levels: levels, state: DX::ResourceStates::CopyDest)
+      gpu_mips = levels > 1 && !@cpu_mipmaps
+      output = allocate_texture(width, height, srgb, target: false, levels: levels, state: DX::ResourceStates::CopyDest,
+        allow_rt: gpu_mips)
       begin
-        write_levels(output, mip_chain(bytes, width, height, srgb, levels))
+        if gpu_mips
+          upload_and_generate_mipmaps(output, bytes)
+        else
+          write_levels(output, mip_chain(bytes, width, height, srgb, levels))
+        end
       rescue error
         output.close
         raise error
@@ -370,12 +654,71 @@ module Garnet::D3D12::Execution
       chain[0, levels]
     end
 
+    # Uploads level 0 into *texture* (currently in `CopyDest`) and generates
+    # levels `1...texture.levels` on the GPU using linear-filtered fullscreen
+    # passes, leaving all subresources in `AllShaderResource`.
+    private def upload_and_generate_mipmaps(texture : Texture, level0 : Bytes) : Nil
+      footprints = @native.copyable_footprints(texture.handle.desc, 0, 1)
+      layout = layout_with_static_sampler(:downsample, InternalShaders::DOWNSAMPLE_REGISTERS, DX::Filter::MinMagMipLinear)
+      pipeline = downsample_pipeline(texture.format, layout)
+      command do |list|
+        staging = current_slot.uploads.allocate(footprints.total_bytes, LibDX::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+        fp = footprints.layouts[0]
+        rows = footprints.row_counts[0].to_i32
+        row_bytes = footprints.row_sizes[0].to_i32
+        pitch = fp.footprint.row_pitch.to_i32
+        rows.times do |row|
+          (staging.pointer + fp.offset + row * pitch).copy_from(level0.to_unsafe + row * row_bytes, row_bytes)
+        end
+        fp.offset += staging.offset.to_u64
+        list.copy_texture_region(DX.subresource_location(texture.handle, 0), DX.footprint_location(staging.resource, fp))
+        @state_log << {texture, texture.state}
+        (1...texture.levels).each do |level|
+          prev_state = level == 1 ? DX::ResourceStates::CopyDest : DX::ResourceStates::RenderTarget
+          list.transition(texture.handle, prev_state, DX::ResourceStates::AllShaderResource, (level - 1).to_u32)
+          list.transition(texture.handle, DX::ResourceStates::CopyDest, DX::ResourceStates::RenderTarget, level.to_u32)
+          mip_rtv = @rtv_heap.allocate
+          current_slot.freed_rtvs << mip_rtv
+          rtv_union = LibDX::RenderTargetViewUnion.new
+          rtv_union.texture_2d = LibDX::Tex2DRTV.new(mip_slice: level.to_u32, plane_slice: 0_u32)
+          rtv_desc = LibDX::RenderTargetViewDesc.new(format: texture.format, view_dimension: DX::RTVDimension::Texture2D, view: rtv_union)
+          @native.create_render_target_view(texture.handle, @rtv_heap.handle(mip_rtv), rtv_desc)
+          srv_index = current_slot.ring.allocate(1)
+          bind_heaps if current_slot.ring.switched?
+          @native.create_shader_resource_view(texture.handle, current_slot.ring.heap.cpu_handle(srv_index),
+            srv_desc(texture.format, 1, 1, level - 1))
+          dst_w = {texture.width >> level, 1}.max
+          dst_h = {texture.height >> level, 1}.max
+          list.set_render_targets([@rtv_heap.handle(mip_rtv)])
+          list.set_viewport(0, 0, dst_w, dst_h)
+          list.set_scissor_rect(0, 0, dst_w, dst_h)
+          list.set_graphics_root_signature(layout.signature)
+          list.set_pipeline_state(pipeline)
+          list.set_primitive_topology(DX::PrimitiveTopology::Trianglelist)
+          list.set_graphics_root_descriptor_table(layout.srv_parameter, current_slot.ring.heap.gpu_handle(srv_index))
+          list.draw_instanced(3)
+        end
+        list.transition(texture.handle, DX::ResourceStates::RenderTarget, DX::ResourceStates::AllShaderResource, (texture.levels - 1).to_u32)
+        texture.state = DX::ResourceStates::AllShaderResource
+      end
+    end
+
+    private def downsample_pipeline(format : DX::Format, layout : RootLayout) : DX::PipelineState
+      @downsample_pipelines[format] ||= begin
+        vertex = ShaderCache.compile(InternalShaders::FULLSCREEN, "vs_5_1", "vs_main")
+        fragment = ShaderCache.compile(InternalShaders::FULLSCREEN, "ps_5_1", "present_main")
+        desc = DX::GraphicsPipelineDesc.new(layout.signature, vertex, fragment)
+        desc.render_target_formats = [format]
+        @native.create_graphics_pipeline_state(desc)
+      end
+    end
+
     # Copies tightly packed *levels* into every mip level of *texture*
     # (in `CopyDest`), leaving it shader-readable.
     private def write_levels(texture : Texture, levels : Array(Bytes)) : Nil
       footprints = @native.copyable_footprints(texture.handle.desc, 0, levels.size)
       command do |list|
-        staging = @uploads.allocate(footprints.total_bytes, LibDX::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+        staging = current_slot.uploads.allocate(footprints.total_bytes, LibDX::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
         levels.each_with_index do |level, index|
           layout = footprints.layouts[index]
           rows = footprints.row_counts[index].to_i32
@@ -394,7 +737,7 @@ module Garnet::D3D12::Execution
 
     def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1) : Texture
       check
-      allocate_texture(width, height, srgb, target: false, levels: levels)
+      allocate_texture(width, height, srgb, target: false, levels: levels, allow_rt: levels > 1)
     end
 
     def copy_dynamic(texture : Texture, srgb : Bool) : Texture
@@ -424,12 +767,16 @@ module Garnet::D3D12::Execution
           raise ArgumentError.new("Mipmapped textures update their whole extent")
         end
         command { |list| transition(list, texture, DX::ResourceStates::CopyDest) }
-        write_levels(texture, mip_chain(bytes, width, height, srgb, texture.levels))
+        if @cpu_mipmaps
+          write_levels(texture, mip_chain(bytes, width, height, srgb, texture.levels))
+        else
+          upload_and_generate_mipmaps(texture, bytes)
+        end
         return
       end
       pitch = (width * 4 + 255) // 256 * 256
       command do |list|
-        staging = @uploads.allocate(pitch * height, LibDX::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+        staging = current_slot.uploads.allocate(pitch * height, LibDX::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
         height.times do |row|
           (staging.pointer + row * pitch).copy_from(bytes.to_unsafe + row * width * 4, width * 4)
         end
@@ -452,7 +799,7 @@ module Garnet::D3D12::Execution
       row_bytes = texture.width * 4
       buffer = @native.create_buffer(footprints.total_bytes, DX::HeapType::Readback)
       begin
-        command do |list|
+        command(wait: true) do |list|
           transition(list, texture, DX::ResourceStates::CopySource)
           list.copy_texture_region(DX.footprint_location(buffer, layout), DX.subresource_location(texture.handle))
           transition(list, texture, DX::ResourceStates::AllShaderResource)
@@ -472,14 +819,15 @@ module Garnet::D3D12::Execution
     # block of the shader-visible ring and binds it as *layout*'s table.
     def bind_textures(list : DX::GraphicsCommandList, layout : RootLayout, textures : Array(Texture?)) : Nil
       return if layout.srv_count == 0
-      first = @ring.allocate(layout.srv_count)
-      bind_heaps if @ring.switched?
+      ring = current_slot.ring
+      first = ring.allocate(layout.srv_count)
+      bind_heaps if ring.switched?
       layout.srv_count.times do |index|
         texture = textures[index]?
         source = @srv_heap.handle(texture ? texture.srv : @null_srv)
-        @native.copy_descriptors(1, @ring.heap.cpu_handle(first + index), source, DX::DescriptorHeapType::CbvSrvUav)
+        @native.copy_descriptors(1, ring.heap.cpu_handle(first + index), source, DX::DescriptorHeapType::CbvSrvUav)
       end
-      list.set_graphics_root_descriptor_table(layout.srv_parameter, @ring.heap.gpu_handle(first))
+      list.set_graphics_root_descriptor_table(layout.srv_parameter, ring.heap.gpu_handle(first))
     end
 
     # Binds the sampler for each `s` register of *layout* (*keys* by register).
@@ -494,7 +842,7 @@ module Garnet::D3D12::Execution
 
     # Uploads *bytes* as constants and binds them to *layout*'s `b` *register*.
     def bind_constants(list : DX::GraphicsCommandList, layout : RootLayout, register : Int32, bytes : Bytes) : UInt64
-      address = @uploads.write(bytes).address
+      address = current_slot.uploads.write(bytes).address
       list.set_graphics_root_constant_buffer_view(layout.cbvs[register], address)
       address
     end
@@ -509,8 +857,9 @@ module Garnet::D3D12::Execution
       @layouts[name] ||= RootLayout.new(@native, yield)
     end
 
-    def layout_with_static_sampler(name : Symbol, registers : Enumerable(RootLayout::Register)) : RootLayout
-      @layouts[name] ||= RootLayout.new(@native, registers, [DX.static_sampler(0, DX::Filter::MinMagMipPoint)])
+    def layout_with_static_sampler(name : Symbol, registers : Enumerable(RootLayout::Register),
+                                   filter : DX::Filter = DX::Filter::MinMagMipPoint) : RootLayout
+      @layouts[name] ||= RootLayout.new(@native, registers, [DX.static_sampler(0, filter)])
     end
 
     # --- Samplers ---------------------------------------------------------
@@ -562,11 +911,18 @@ module Garnet::D3D12::Execution
 
     # The DXGI format of *format* color targets.
     def color_format(format : Graphics::ColorFormat) : DX::Format
-      return DX::Format::R8G8B8A8Unorm unless format.hdr?
-      support = @native.format_support(DX::Format::R16G16B16A16Float)[0]
-      required = DX::FormatSupport1::RenderTarget | DX::FormatSupport1::Blendable | DX::FormatSupport1::ShaderSample
-      raise ArgumentError.new("Direct3D 12 device lacks blendable RGBA16F targets") unless support & required == required
-      DX::Format::R16G16B16A16Float
+      case format
+      in .rgba8?         then DX::Format::R8G8B8A8Unorm
+      in .r8?            then DX::Format::R8Unorm
+      in .rg8?           then DX::Format::R8G8Unorm
+      in .rg16_f?        then DX::Format::R16G16Float
+      in .r11_g11_b10_f? then DX::Format::R11G11B10Float
+      in .rgba16_f?
+        support = @native.format_support(DX::Format::R16G16B16A16Float)[0]
+        required = DX::FormatSupport1::RenderTarget | DX::FormatSupport1::Blendable | DX::FormatSupport1::ShaderSample
+        raise ArgumentError.new("Direct3D 12 device lacks blendable RGBA16F targets") unless support & required == required
+        DX::Format::R16G16B16A16Float
+      end
     end
 
     # The root signature of every 2D fragment stage: `Graphics::Shaders::Draw2D`
@@ -612,7 +968,7 @@ module Garnet::D3D12::Execution
         check_resource(destination)
         raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
       end
-      output = destination || allocate_texture(width, height, false, target: true, hdr: format.hdr?)
+      output = destination || allocate_texture(width, height, false, target: true, format: color_format(format))
       begin
         pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver)
         list = begin_list
@@ -639,7 +995,7 @@ module Garnet::D3D12::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one, which leaves its root view unset).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes,
-             sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture,
+             sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, aux : Texture? = nil,
              blend = Graphics::DirectBlend::SourceOver, fragment = Graphics::Draw2DFragment::Draw,
              params : Bytes = Bytes.empty)
       check
@@ -647,15 +1003,16 @@ module Garnet::D3D12::Execution
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
       [positions, uvs, indices, texture, vertex_tint].each { |resource| check_resource(resource) }
       check_resource(mask) if mask
-      raise ArgumentError.new("Cannot sample the active render target") if output.same?(texture) || output.same?(mask)
+      check_resource(aux) if aux
+      raise ArgumentError.new("Cannot sample the active render target") if output.same?(texture) || output.same?(mask) || output.same?(aux)
       list = @list
       layout = layout_2d
       list.set_pipeline_state(pipeline_2d(@active_format, fragment, blend))
-      [texture, mask, vertex_tint].each { |resource| resource.try { |value| transition(list, value, DX::ResourceStates::AllShaderResource) } }
+      [texture, mask, vertex_tint, aux].each { |resource| resource.try { |value| transition(list, value, DX::ResourceStates::AllShaderResource) } }
       bind_constants(list, layout, 2, uniforms)
       bind_constants(list, layout, PARAMS_REGISTER_2D, params) unless params.empty?
-      bind_textures(list, layout, [texture, mask || texture, nil, vertex_tint])
-      bind_samplers(list, layout, {0 => sampler_2d(sampler), 1 => LINEAR, 3 => NEAREST})
+      bind_textures(list, layout, [texture, mask || texture, nil, vertex_tint, nil, aux || texture])
+      bind_samplers(list, layout, {0 => sampler_2d(sampler), 1 => LINEAR, 3 => NEAREST, 5 => LINEAR})
       list.set_vertex_buffers(0, [vertex_view(positions, 8), vertex_view(uvs, 8)])
       list.set_index_buffer(index_view(indices))
       list.draw_indexed_instanced(count, 1, 0, 0, 0)
@@ -706,6 +1063,7 @@ module Garnet::D3D12::Execution
 
     def collect
       check
+      reclaim_completed_slots
     end
 
     def close
@@ -718,22 +1076,26 @@ module Garnet::D3D12::Execution
       stop_timing
       @pipelines_2d.each_value(&.release)
       @pipelines_2d.clear
+      @downsample_pipelines.each_value(&.release)
+      @downsample_pipelines.clear
+      @compute_pipelines.each_value do |(layout, pipeline)|
+        pipeline.release
+        layout.close
+      end
+      @compute_pipelines.clear
       @layouts.each_value(&.close)
       @layouts.clear
       @samplers.try &.close
       @samplers = nil
-      @ring.close
-      @uploads.close
+      @slots.each(&.close(@srv_heap, @rtv_heap, @dsv_heap))
+      @slots.clear
       @srv_heap.close
       @rtv_heap.close
       @dsv_heap.close
-      @retired.each(&.release)
-      @retired.clear
       @closed = true
       @event.close
       @fence.release
       @list.release
-      @allocator.release
       @queue.release
       @native.release
     end

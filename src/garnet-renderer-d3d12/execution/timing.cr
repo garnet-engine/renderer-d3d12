@@ -9,21 +9,26 @@ module Garnet::D3D12::Execution
   # frame's results are always available: `#end_frame` reads them and
   # moves on to the next slot.
   class GpuTimer
-    FRAMES  =   3
+    FRAMES  =   5
     QUERIES = 256
 
     # :nodoc:
     # One frame's slot: its named intervals (pairs of query indices), how
-    # many queries it has handed out and how many are resolved.
+    # many queries it has handed out, how many are resolved, and the fence
+    # value that guarantees its timestamps have landed in the readback buffer.
     class Slot
       getter passes = [] of Tuple(String, Array(Tuple(Int32, Int32)))
       property used = 0
       property resolved = 0
+      property fence_value = 0_u64
+      property? pending = false
 
       def clear : Nil
         @passes.clear
         @used = 0
         @resolved = 0
+        @fence_value = 0_u64
+        @pending = false
       end
     end
 
@@ -31,6 +36,7 @@ module Garnet::D3D12::Execution
     @readback : DX::Resource
     @slots : Array(Slot)
     @current = 0
+    @pending = Deque(Int32).new
 
     # *frequency* is the queue's timestamp ticks per second.
     def initialize(device : DX::Device, @frequency : UInt64)
@@ -73,27 +79,42 @@ module Garnet::D3D12::Execution
       slot.resolved = slot.used
     end
 
-    # Closes the current frame (when it measured anything) and yields its
-    # passes.
-    def end_frame(& : Array(Graphics::GPUPassTiming) ->) : Nil
+    # Closes the current frame (when it measured anything) and yields every
+    # closed frame whose fence has completed, oldest first.
+    def end_frame(completed_fence : UInt64, latest_fence : UInt64, & : Array(Graphics::GPUPassTiming) ->) : Nil
       slot = @slots[@current]
       if slot.passes.empty?
         slot.clear
-        return
+      else
+        slot.fence_value = latest_fence
+        slot.pending = true
+        @pending << @current
+        @current = (@current + 1) % FRAMES
+        if @slots[@current].pending?
+          @pending.delete(@current)
+        end
+        @slots[@current].clear
       end
-      base = @current * QUERIES
+      while index = @pending.first?
+        ready = @slots[index]
+        break if ready.fence_value > completed_fence
+        @pending.shift
+        passes = read_slot(index, ready)
+        ready.clear
+        yield passes
+      end
+    end
+
+    private def read_slot(index : Int32, slot : Slot) : Array(Graphics::GPUPassTiming)
+      base = index * QUERIES
       ticks = @readback.read(slot.resolved * 8, base * 8)
-      values = Slice(UInt64).new(slot.resolved) { |index| IO::ByteFormat::LittleEndian.decode(UInt64, ticks[index * 8, 8]) }
-      passes = slot.passes.map do |name, intervals|
+      values = Slice(UInt64).new(slot.resolved) { |offset| IO::ByteFormat::LittleEndian.decode(UInt64, ticks[offset * 8, 8]) }
+      slot.passes.map do |name, intervals|
         elapsed = intervals.sum(0_u64) do |start, finish|
           start - base < values.size && finish - base < values.size ? values[finish - base] &- values[start - base] : 0_u64
         end
         Graphics::GPUPassTiming.new(name, elapsed.to_f64 * 1000.0 / @frequency)
       end
-      slot.clear
-      @current = (@current + 1) % FRAMES
-      @slots[@current].clear
-      yield passes
     end
 
     def close : Nil
@@ -123,14 +144,14 @@ module Garnet::D3D12::Execution
       @timer ||= GpuTimer.new(@native, @timestamp_frequency)
     end
 
-    # Ends the timed frame, yielding its passes.
+    # Ends the timed frame, yielding each completed frame's passes.
     def end_timing_frame(& : Array(Graphics::GPUPassTiming) ->) : Nil
-      @timer.try &.end_frame { |passes| yield passes }
+      @timer.try &.end_frame(@fence.completed_value, @fence_value) { |passes| yield passes }
     end
 
-    # Stops timing and frees the query heap. The queue is idle between
-    # submissions, so no query is in use.
+    # Stops timing and frees the query heap after draining in-flight work.
     def stop_timing : Nil
+      wait_idle if @timer
       @timer.try &.close
       @timer = nil
     end
