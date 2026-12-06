@@ -275,29 +275,47 @@ module Garnet::D3D12
       render_scope { render_into(draws, target, nil) }
     end
 
+    private def supports_drawing_scissor? : Bool
+      true
+    end
+
+    @prepared_2d = [] of Tuple(Graphics::Draw, Execution::Buffer, Execution::Buffer, Execution::Buffer, NativeTexture, NativeTexture?, NativeTexture, NativeTexture?)
+
     private def render_into(draws : Enumerable(Graphics::Draw), target : Graphics::RenderTarget, destination : Graphics::Texture?) : Graphics::Texture
       check
       # Finish source reads and uploads before starting the render pass. Retain
       # native wrappers until encoding completes, even for temporary draw input.
-      prepared = draws.map do |draw|
-        {draw, upload(draw.mesh.positions, @floats), upload(draw.mesh.uvs, @floats),
-         upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture),
-         draw.material.secondary_texture.try { |texture| prepare(texture) },
-         prepare((draw.mesh.vertex_tint || DEFAULT_TINT).texture),
-         draw.material.aux_texture.try { |texture| prepare(texture) }}
+      prepared = @prepared_2d
+      prepared.clear
+      draws.each do |draw|
+        prepared << {draw, upload(draw.mesh.positions, @floats), upload(draw.mesh.uvs, @floats),
+                     upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture),
+                     draw.material.secondary_texture.try { |texture| prepare(texture) },
+                     prepare((draw.mesh.vertex_tint || DEFAULT_TINT).texture),
+                     draw.material.aux_texture.try { |texture| prepare(texture) }}
       end
       handle = nil.as(Execution::Texture?)
       begin
         handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle }, format: target.format,
           label: timing_label("2d"))
+        scissor = nil.as(Graphics::DrawingScissor?)
         prepared.each do |entry|
           draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
+          if (clip = draw.drawing_scissor) != scissor
+            if clip
+              @device.set_scissor(clip.left, clip.top, clip.right, clip.bottom)
+            else
+              @device.set_scissor(0, 0, target.width, target.height)
+            end
+            scissor = clip
+          end
           material = draw.material
           uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !draw.mesh.vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
             native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint: vertex_tint.handle,
             aux: aux_native.try(&.handle), blend: draw.blend,
-            fragment: Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params)
+            fragment: Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params,
+            default_params: @uniforms_2d.default_paint_params?)
         end
         @device.end_render
         if destination
@@ -310,6 +328,7 @@ module Garnet::D3D12
         handle = nil
         texture(native)
       ensure
+        @prepared_2d.clear
         @device.abort_render
         handle.try(&.close) unless destination
       end

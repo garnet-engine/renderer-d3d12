@@ -215,4 +215,32 @@ describe "Direct3D 12 3D multisampling" do
       renderer.close
     end
   end
+
+  it "clips nested rectangular drawings with hardware scissor without scratch targets" do
+    renderer = Garnet::D3D12::Renderer.new
+    begin
+      renderer.transient_active_limit = 0_i64
+      red = G::Drawing.record do |canvas|
+        canvas.scale(24_f32, 24_f32)
+        canvas.draw_mesh(G::Drawing::QUAD, G::Material.new(G::TextureRegion.new(G::Drawing.white), tint: Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32)))
+      end
+      stops = [G::GradientStop.new(0_f32, Garnet::Color.new(0_f32, 0_f32, 1_f32, 1_f32)),
+               G::GradientStop.new(1_f32, Garnet::Color.new(0_f32, 1_f32, 0_f32, 1_f32))]
+      grad = G::LinearGradient.new(0_f32, 0_f32, 24_f32, 0_f32, stops)
+      bg = G::Drawing.record do |canvas|
+        canvas.scale(24_f32, 24_f32)
+        canvas.draw_mesh(G::Drawing::QUAD, G::Material.new(G::TextureRegion.new(G::Drawing.white), gradient: grad))
+      end
+      inner = G::RectangleClipOp.new(red, G::RectangleClip.new(12_f32, 12_f32), Garnet::Math::Mat4.identity.translate(8_f32, 6_f32))
+      outer = G::RectangleClipOp.new(G::Drawing.adopt([inner.as(G::DrawingOp)]), G::RectangleClip.new(16_f32, 16_f32), Garnet::Math::Mat4.identity)
+      drawing = G::Drawing.adopt([G::PictureOp.new(bg).as(G::DrawingOp), outer.as(G::DrawingOp)])
+      image = renderer.readback(renderer.render(drawing, G::RenderTarget.new(24, 24), samples: 1))
+      pixel(image, 10, 10).should eq([255_u8, 0_u8, 0_u8, 255_u8])
+      pixel(image, 15, 15).should eq([255_u8, 0_u8, 0_u8, 255_u8])
+      pixel(image, 18, 10)[0].should eq(0_u8)
+      pixel(image, 2, 2)[2].should be > 150_u8
+    ensure
+      renderer.close
+    end
+  end
 end

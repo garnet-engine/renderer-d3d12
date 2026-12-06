@@ -79,10 +79,23 @@ module Garnet::D3D12::Execution
     @downsample_pipelines = {} of DX::Format => DX::PipelineState
     @compute_pipelines = {} of Tuple(String, UInt64) => Tuple(RootLayout, DX::PipelineState)
     @texture_formats = Set(Graphics::TextureFormat).new
-    # The active 2D pass: its output, format and timing.
+    # The active 2D pass: its output, format, timing and cached bindings.
     @active_output : Texture?
     @active_format = Graphics::ColorFormat::RGBA8
     @timed_2d : Tuple(String, Int32)?
+    @bound_pipeline_2d : Tuple(Graphics::Draw2DStage, Graphics::DirectBlend)? = nil
+    @bound_positions_2d : Buffer? = nil
+    @bound_uvs_2d : Buffer? = nil
+    @bound_indices_2d : Buffer? = nil
+    @bound_tex_2d : Texture? = nil
+    @bound_mask_2d : Texture? = nil
+    @bound_tint_2d : Texture? = nil
+    @bound_aux_2d : Texture? = nil
+    @bound_sampler_2d : SamplerKey? = nil
+    @bound_default_params_2d = false
+    @default_paint_address_2d = 0_u64
+    @textures_2d_scratch = Array(Texture?).new(6, nil)
+    @samplers_2d_scratch = {0 => LINEAR, 1 => LINEAR, 3 => NEAREST, 5 => LINEAR}
 
     def initialize
       debug = ENV["GARNET_D3D12_DEBUG"]? == "1"
@@ -200,6 +213,11 @@ module Garnet::D3D12::Execution
 
     private def bind_heaps : Nil
       @list.set_descriptor_heaps([current_slot.ring.heap, samplers.heap])
+      @bound_tex_2d = nil
+      @bound_mask_2d = nil
+      @bound_tint_2d = nil
+      @bound_aux_2d = nil
+      @bound_sampler_2d = nil
     end
 
     private def submit(*, wait : Bool = false) : Nil
@@ -982,12 +1000,23 @@ module Garnet::D3D12::Execution
         list.set_scissor_rect(0, 0, width, height)
         list.set_graphics_root_signature(layout_2d.signature)
         list.set_primitive_topology(DX::PrimitiveTopology::Trianglelist)
+        reset_2d_bindings
       rescue error
         abort_render
         output.close unless destination
         raise error
       end
       output
+    end
+
+    def set_scissor(left : Int32, top : Int32, right : Int32, bottom : Int32) : Nil
+      check
+      output = @active_output || raise Graphics::Error.new("No active render pass")
+      x0 = left.clamp(0, output.width)
+      y0 = top.clamp(0, output.height)
+      x1 = right.clamp(x0, output.width)
+      y1 = bottom.clamp(y0, output.height)
+      @list.set_scissor_rect(x0, y0, x1, y1)
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
@@ -998,25 +1027,109 @@ module Garnet::D3D12::Execution
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes,
              sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, aux : Texture? = nil,
              blend = Graphics::DirectBlend::SourceOver, fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw,
-             params : Bytes = Bytes.empty)
+             params : Bytes = Bytes.empty, default_params : Bool = false)
       check
       output = @active_output || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
-      [positions, uvs, indices, texture, vertex_tint].each { |resource| check_resource(resource) }
+      check_resource(positions)
+      check_resource(uvs)
+      check_resource(indices)
+      prepare_2d_textures(output, texture, mask, vertex_tint, aux)
+      list = @list
+      layout = layout_2d
+      pipeline_key = {fragment, blend}
+      unless pipeline_key == @bound_pipeline_2d
+        list.set_pipeline_state(pipeline_2d(@active_format, fragment, blend))
+        @bound_pipeline_2d = pipeline_key
+      end
+      bind_constants(list, layout, 2, uniforms)
+      bind_2d_params(list, layout, params, default_params)
+      bind_2d_descriptors(list, layout, sampler_2d(sampler), texture, mask || texture, vertex_tint, aux || texture)
+      bind_2d_geometry(list, positions, uvs, indices)
+      list.draw_indexed_instanced(count, 1, 0, 0, 0)
+    end
+
+    private def prepare_2d_textures(output : Texture, texture : Texture, mask : Texture?, vertex_tint : Texture, aux : Texture?) : Nil
+      check_resource(texture)
+      check_resource(vertex_tint)
       check_resource(mask) if mask
       check_resource(aux) if aux
       raise ArgumentError.new("Cannot sample the active render target") if output.same?(texture) || output.same?(mask) || output.same?(aux)
-      list = @list
-      layout = layout_2d
-      list.set_pipeline_state(pipeline_2d(@active_format, fragment, blend))
-      [texture, mask, vertex_tint, aux].each { |resource| resource.try { |value| transition(list, value, DX::ResourceStates::AllShaderResource) } }
-      bind_constants(list, layout, 2, uniforms)
-      bind_constants(list, layout, PARAMS_REGISTER_2D, params) unless params.empty?
-      bind_textures(list, layout, [texture, mask || texture, nil, vertex_tint, nil, aux || texture])
-      bind_samplers(list, layout, {0 => sampler_2d(sampler), 1 => LINEAR, 3 => NEAREST, 5 => LINEAR})
-      list.set_vertex_buffers(0, [vertex_view(positions, 8), vertex_view(uvs, 8)])
-      list.set_index_buffer(index_view(indices))
-      list.draw_indexed_instanced(count, 1, 0, 0, 0)
+      transition(@list, texture, DX::ResourceStates::AllShaderResource)
+      transition(@list, mask, DX::ResourceStates::AllShaderResource) if mask
+      transition(@list, vertex_tint, DX::ResourceStates::AllShaderResource)
+      transition(@list, aux, DX::ResourceStates::AllShaderResource) if aux
+    end
+
+    private def bind_2d_params(list : DX::GraphicsCommandList, layout : RootLayout, params : Bytes, default_params : Bool) : Nil
+      return if params.empty?
+      if default_params
+        unless @bound_default_params_2d
+          if @default_paint_address_2d == 0_u64
+            @default_paint_address_2d = bind_constants(list, layout, PARAMS_REGISTER_2D, params)
+          else
+            bind_constants(list, layout, PARAMS_REGISTER_2D, @default_paint_address_2d)
+          end
+          @bound_default_params_2d = true
+        end
+      else
+        bind_constants(list, layout, PARAMS_REGISTER_2D, params)
+        @bound_default_params_2d = false
+      end
+    end
+
+    private def bind_2d_descriptors(list : DX::GraphicsCommandList, layout : RootLayout, sampler_key : SamplerKey,
+                                    texture : Texture, mask_tex : Texture, vertex_tint : Texture, aux_tex : Texture) : Nil
+      unless sampler_key == @bound_sampler_2d
+        @samplers_2d_scratch[0] = sampler_key
+        bind_samplers(list, layout, @samplers_2d_scratch)
+        @bound_sampler_2d = sampler_key
+      end
+      unless texture.same?(@bound_tex_2d) && mask_tex.same?(@bound_mask_2d) && vertex_tint.same?(@bound_tint_2d) && aux_tex.same?(@bound_aux_2d)
+        @textures_2d_scratch[0] = texture
+        @textures_2d_scratch[1] = mask_tex
+        @textures_2d_scratch[2] = nil
+        @textures_2d_scratch[3] = vertex_tint
+        @textures_2d_scratch[4] = nil
+        @textures_2d_scratch[5] = aux_tex
+        bind_textures(list, layout, @textures_2d_scratch)
+        @bound_tex_2d = texture
+        @bound_mask_2d = mask_tex
+        @bound_tint_2d = vertex_tint
+        @bound_aux_2d = aux_tex
+        if @bound_sampler_2d.nil?
+          @samplers_2d_scratch[0] = sampler_key
+          bind_samplers(list, layout, @samplers_2d_scratch)
+          @bound_sampler_2d = sampler_key
+        end
+      end
+    end
+
+    private def bind_2d_geometry(list : DX::GraphicsCommandList, positions : Buffer, uvs : Buffer, indices : Buffer) : Nil
+      unless positions.same?(@bound_positions_2d) && uvs.same?(@bound_uvs_2d)
+        list.set_vertex_buffers(0, [vertex_view(positions, 8), vertex_view(uvs, 8)])
+        @bound_positions_2d = positions
+        @bound_uvs_2d = uvs
+      end
+      unless indices.same?(@bound_indices_2d)
+        list.set_index_buffer(index_view(indices))
+        @bound_indices_2d = indices
+      end
+    end
+
+    private def reset_2d_bindings : Nil
+      @bound_pipeline_2d = nil
+      @bound_positions_2d = nil
+      @bound_uvs_2d = nil
+      @bound_indices_2d = nil
+      @bound_tex_2d = nil
+      @bound_mask_2d = nil
+      @bound_tint_2d = nil
+      @bound_aux_2d = nil
+      @bound_sampler_2d = nil
+      @bound_default_params_2d = false
+      @default_paint_address_2d = 0_u64
+      @textures_2d_scratch.fill(nil)
     end
 
     def vertex_view(buffer : Buffer, stride : Int) : DX::VertexBufferView
@@ -1034,6 +1147,7 @@ module Garnet::D3D12::Execution
       finish_timed_2d(@list)
       @active_output = nil
       @timed_2d = nil
+      reset_2d_bindings
       submit
     end
 
@@ -1042,6 +1156,7 @@ module Garnet::D3D12::Execution
       return if @closed
       @active_output = nil
       @timed_2d = nil
+      reset_2d_bindings
       abandon_list if @recording
     end
 
