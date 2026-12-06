@@ -23,8 +23,9 @@ module Garnet::D3D12
         extra_tex = frame.environment.extra_lights_texture
         extra_count = frame.environment.extra_light_count
         cluster_texture = prepare(extra_tex || Graphics::Drawing.white)
+        grid = frame.cluster_grid
         cluster_grid_tex = prepare(
-          (extra_count > 0 && (grid = frame.cluster_grid) && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
+          (extra_count > 0 && grid && grid.light_count > 0) ? grid.atlas_texture : Graphics::Drawing.white
         )
         probe_texture = prepare(frame.probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
         packer = @uniforms_3d.frame(view_projection: frame.view_projection, environment: lighting,
