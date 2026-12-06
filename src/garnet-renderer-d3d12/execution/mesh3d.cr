@@ -290,7 +290,9 @@ module Garnet::D3D12::Execution
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), lightmap : Texture?, lightmap_sampler : Graphics::Sampler3D,
                 format : Graphics::ColorFormat, program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None, *, probe_volume : Texture? = nil, cluster_data : Texture? = nil,
-                vertex : Graphics::Vertex3D? = nil, morph_targets : Texture? = nil) : Nil
+                vertex : Graphics::Vertex3D? = nil, morph_targets : Texture? = nil,
+                reflection_probe : Texture? = nil, cluster_grid : Texture? = nil,
+                instance_matrices : Bytes? = nil) : Nil
       draw = batch.draw
       material = draw.material
       layout = layout_3d
@@ -312,19 +314,22 @@ module Garnet::D3D12::Execution
         bind_constants(list, layout, PARAMETER_REGISTER_3D, address)
       end
       bindings = MeshShaders::BINDINGS
+      repeat_u = sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat))
       textures = Array(Texture?).new(layout.srv_count, nil)
       textures[bindings["base"]] = texture
       textures[bindings["shadowImage"]] = shadow
       textures[bindings["specularImage"]] = specular
       textures[bindings["sceneDepthImage"]] = scene
       samplers = {
-        bindings["base"]              => sampler_3d(material.sampler.for_levels(texture.levels)),
-        bindings["shadowImage"]       => NEAREST,
-        bindings["specularImage"]     => sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)),
-        bindings["sceneDepthImage"]   => NEAREST,
-        bindings["probeVolumeImage"]  => LINEAR,
-        bindings["clusterDataImage"]  => NEAREST,
-        bindings["morphTargetsImage"] => NEAREST,
+        bindings["base"]                 => sampler_3d(material.sampler.for_levels(texture.levels)),
+        bindings["shadowImage"]          => NEAREST,
+        bindings["specularImage"]        => repeat_u,
+        bindings["sceneDepthImage"]      => NEAREST,
+        bindings["probeVolumeImage"]     => LINEAR,
+        bindings["clusterDataImage"]     => NEAREST,
+        bindings["morphTargetsImage"]    => NEAREST,
+        bindings["reflectionProbeImage"] => repeat_u,
+        bindings["clusterGridImage"]     => NEAREST,
       }
       maps.each_with_index do |(map, settings), index|
         textures[bindings[PHYSICAL_MAPS_3D[index]]] = map
@@ -337,10 +342,21 @@ module Garnet::D3D12::Execution
       textures[bindings["probeVolumeImage"]] = probe_volume if probe_volume
       textures[bindings["clusterDataImage"]] = cluster_data if cluster_data
       textures[bindings["morphTargetsImage"]] = morph_targets if morph_targets
+      textures[bindings["reflectionProbeImage"]] = reflection_probe if reflection_probe
+      textures[bindings["clusterGridImage"]] = cluster_grid if cluster_grid
       textures.each { |value| value.try { |sampled| transition(list, sampled, DX::ResourceStates::AllShaderResource) unless sampled.depth? } }
       bind_textures(list, layout, textures)
       bind_samplers(list, layout, samplers)
-      views = Array(DX::VertexBufferView).new(streams.size) { |index| vertex_view(streams[index] || zeros, VERTEX_STRIDES_3D[index]) }
+      views = Array(DX::VertexBufferView).new(streams.size + 1) do |index|
+        if index < streams.size
+          vertex_view(streams[index] || zeros, VERTEX_STRIDES_3D[index])
+        elsif inst_bytes = instance_matrices
+          inst_address = current_slot.uploads.write(inst_bytes).address
+          DX::VertexBufferView.new(buffer_location: inst_address, size_in_bytes: inst_bytes.size.to_u32, stride_in_bytes: 64_u32)
+        else
+          vertex_view(zeros, 64)
+        end
+      end
       list.set_vertex_buffers(0, views)
       list.set_index_buffer(index_view(indices))
       list.draw_indexed_instanced(draw.mesh.indices.size, batch.size, 0, 0, 0)
@@ -355,9 +371,14 @@ module Garnet::D3D12::Execution
       raise Graphics::BackendError.new("Material program #{program.try(&.name)} has no HLSL") if source.empty?
       fragment = ShaderCache.compile(source, "ps_5_1")
       desc = DX::GraphicsPipelineDesc.new(layout.signature, vertex, fragment)
-      desc.input_layout = VERTEX_FORMATS_3D.map_with_index do |vertex_format, index|
+      elements = VERTEX_FORMATS_3D.map_with_index do |vertex_format, index|
         DX::InputElement.new("TEXCOORD", vertex_format, 0_u32, index.to_u32, index.to_u32)
       end.to_a
+      4.times do |col|
+        elements << DX::InputElement.new("TEXCOORD", DX::Format::R32G32B32A32Float, (col * 16).to_u32,
+          (10 + col).to_u32, 10_u32, DX::InputClassification::PerInstanceData, 1_u32)
+      end
+      desc.input_layout = elements
       desc.rasterizer = DX.rasterizer_desc(debug.wireframe? ? DX::FillMode::Wireframe : DX::FillMode::Solid,
         double_sided ? DX::CullMode::None : DX::CullMode::Back, front_counter_clockwise: !flip_cull, multisample: samples > 1)
       overdraw = debug.overdraw?
