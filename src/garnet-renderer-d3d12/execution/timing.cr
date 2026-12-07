@@ -22,6 +22,7 @@ module Garnet::D3D12::Execution
       property resolved = 0
       property fence_value = 0_u64
       property? pending = false
+      property anchor_cpu_ns : Int64 = 0_i64
 
       def clear : Nil
         @passes.clear
@@ -29,6 +30,7 @@ module Garnet::D3D12::Execution
         @resolved = 0
         @fence_value = 0_u64
         @pending = false
+        @anchor_cpu_ns = 0_i64
       end
     end
 
@@ -51,6 +53,7 @@ module Garnet::D3D12::Execution
     def reserve(count : Int32) : Int32?
       slot = @slots[@current]
       return if slot.used + count > QUERIES
+      slot.anchor_cpu_ns = Crystal::System::Time.ticks.to_i64! if slot.used == 0
       first = @current * QUERIES + slot.used
       slot.used += count
       first
@@ -109,11 +112,16 @@ module Garnet::D3D12::Execution
       base = index * QUERIES
       ticks = @readback.read(slot.resolved * 8, base * 8)
       values = Slice(UInt64).new(slot.resolved) { |offset| IO::ByteFormat::LittleEndian.decode(UInt64, ticks[offset * 8, 8]) }
+      first_tick = values.empty? ? 0_u64 : values[0]
       slot.passes.map do |name, intervals|
         elapsed = intervals.sum(0_u64) do |start, finish|
           start - base < values.size && finish - base < values.size ? values[finish - base] &- values[start - base] : 0_u64
         end
-        Graphics::GPUPassTiming.new(name, elapsed.to_f64 * 1000.0 / @frequency)
+        start_ns = if slot.anchor_cpu_ns > 0 && (first_pair = intervals.first?) && first_pair[0] - base < values.size
+                     offset_ticks = values[first_pair[0] - base] &- first_tick
+                     slot.anchor_cpu_ns + (offset_ticks.to_f64 * 1_000_000_000.0 / @frequency).to_i64
+                   end
+        Graphics::GPUPassTiming.new(name, elapsed.to_f64 * 1000.0 / @frequency, start_ns: start_ns)
       end
     end
 
