@@ -59,8 +59,9 @@ jobs:
       - name: Install GLFW
         run: |
           curl -fsSL -o glfw.zip "https://github.com/glfw/glfw/releases/download/${GLFW_VERSION}/glfw-${GLFW_VERSION}.bin.WIN64.zip"
-          unzip -q glfw.zip -d "$RUNNER_TEMP"
+          7z x -y -o"$RUNNER_TEMP" glfw.zip > /dev/null
           glfw_lib="$RUNNER_TEMP/glfw-${GLFW_VERSION}.bin.WIN64/lib-vc2022"
+          test -s "$glfw_lib/glfw3.lib"
           echo "CRYSTAL_LIBRARY_PATH=$(crystal env CRYSTAL_LIBRARY_PATH);$(cygpath -w "$glfw_lib")" >> "$GITHUB_ENV"
           cygpath -w "$glfw_lib" >> "$GITHUB_PATH"
 
