@@ -57,9 +57,9 @@ module Garnet::D3D12
             outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
             scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, -1_f32],
             tangents: !mesh.tangents.nil?, instance_buffer: use_instance_buffer).dup
-          # Debug views draw every batch with the built-in program.
+          # Auxiliary passes replace shading but keep the material silhouette.
           program = frame.output.color? && frame.debug_view.lit? ? material.program : nil
-          vertex = frame.output.color? && frame.debug_view.lit? ? material.vertex : nil
+          vertex = material.vertex
           parameters = (program || vertex) && material.parameters.try(&.bytes)
           maps = material.physical_maps.map { |map| {prepare(map.try(&.texture) || Graphics::Drawing.white).handle,
                                                      map.try(&.sampler) || Graphics::Sampler3D.new} }.to_a
