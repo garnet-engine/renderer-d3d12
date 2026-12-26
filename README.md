@@ -168,9 +168,14 @@ largest supported one.
 
 A color `Frame3D` with a `debug_view` other than `Lit` (see
 [graphics](https://github.com/garnet-engine/graphics#debug-views-and-gpu-timings))
-draws its main scene pass with the built-in mesh program for every batch,
+draws its main scene pass with the built-in mesh fragment shader for every batch,
 ignoring custom `Material3D#program`s. Shadow, depth and mask passes are
 unchanged.
+
+Custom `Vertex3D` shaders and their per-draw parameters run in debug views,
+shadow and camera depth, outline masks, normal/roughness and velocity passes.
+This keeps their silhouettes aligned with the lit image. Motion vectors still
+depend on the current and previous clip positions supplied by the shader.
 
 - `Wireframe` uses pipeline variants with `D3D12_FILL_MODE_WIREFRAME`,
   which every device supports (`renderer.wireframe_lines?` is true).

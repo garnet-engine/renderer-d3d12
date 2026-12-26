@@ -298,7 +298,6 @@ module Garnet::D3D12::Execution
       layout = layout_3d
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
       program = nil unless debug.none?
-      vertex = nil unless debug.none?
       key = {format, vertex, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
       pipeline = @pipelines_3d[key] ||= make_pipeline_3d(key, layout)
       scene = @scene_depth_3d || raise Graphics::Error.new("3D draw outside a 3D frame")

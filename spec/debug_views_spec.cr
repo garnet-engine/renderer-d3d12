@@ -1,4 +1,5 @@
 require "spec"
+require "garnet-graphics-testing/vertex_shift"
 require "../src/garnet-renderer-d3d12"
 require "garnet-graphics-testing"
 
@@ -38,6 +39,21 @@ private def overlap_frame(view : DG::DebugView3D) : DG::Frame3D
 end
 
 describe "Direct3D 12 debug views" do
+  it "keeps per-draw vertex offsets in debug and auxiliary passes" do
+    renderer = Garnet::D3D12::Renderer.new
+    begin
+      Garnet::Graphics::Testing.vertex_shift_frames.each do |pass, frame|
+        image = renderer.readback(renderer.render(frame))
+        pixels = image.pixels.to_a
+        clear = pixels[0, 4]
+        covered = [4, 16, 28].map { |x| pixels[16 * image.row_stride + x * 4, 4] != clear }
+        covered.should eq([true, false, true]), "#{pass} coverage was #{covered}"
+      end
+    ensure
+      renderer.close
+    end
+  end
+
   it "renders every view of a lit scene" do
     renderer = Garnet::D3D12::Renderer.new
     begin
