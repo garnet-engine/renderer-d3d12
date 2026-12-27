@@ -417,6 +417,9 @@ module Garnet::D3D12
     # The name a 3D *frame*'s mesh passes are timed under.
     private def timing_label_3d(frame : Graphics::Frame3D) : String?
       return unless @gpu_timings.try(&.enabled?)
+      if label = frame.profile_label
+        return label
+      end
       case frame.output
       in .depth?            then "shadow"
       in .mask?             then "outline"

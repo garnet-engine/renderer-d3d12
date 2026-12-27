@@ -156,6 +156,15 @@ describe "Direct3D 12 GPU timings" do
       timings.latest.each(&.milliseconds.should(be >= 0.0))
       timings.total_milliseconds.should be > 0.0
 
+      lit.profile_label = "material.preview.17"
+      4.times { renderer.render(lit) }
+      _, passes = timings.snapshot
+      passes.map(&.name).should eq(["material.preview.17", "ssao", "edges"])
+
+      lit.profile_label = nil
+      4.times { renderer.render(lit) }
+      timings.latest.map(&.name).should eq(["scene", "ssao", "edges"])
+
       4.times { renderer.render(quad, DG::RenderTarget.new(8, 8)) }
       timings.latest.map(&.name).should eq(["2d"])
 
